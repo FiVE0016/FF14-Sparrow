@@ -6,6 +6,14 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="Journey/**/*.cs;Atlas/**/*.cs" />
+    <Compile Include="../Sparrow/RouteView.cs" />
+    <Compile Include="../Sparrow/JumpEvidence.cs;../Sparrow/PluginActionScope.cs" />
+    <Compile Include="../Sparrow/AtlasGuidance.cs" />
+    <Compile Include="../Sparrow/AtlasMesh.cs;../Sparrow/AtlasView.cs;../Sparrow/AtlasTriangle.cs;../Sparrow/AtlasRaster.cs;../Sparrow/AtlasPath.cs;../Sparrow/AtlasCache.cs" />
+    <Compile Include="../Sparrow/Obstacles.cs" />
+    <Compile Include="../Sparrow/JumpGeometry.cs;../Sparrow/JumpRoute.cs" />
+    <Compile Include="../Sparrow/GroundSearch.cs;../Sparrow/Passages.cs" />
     <Compile Include="../Sparrow/Contracts.cs;../Sparrow/SceneWait.cs;../Sparrow/Planner*.cs;../Sparrow/ThreatMap.cs;../Sparrow/RouteSession.cs;../Sparrow/DrivePolicy.cs;../Sparrow/Terrain.cs" />
   </ItemGroup>
 </Project>

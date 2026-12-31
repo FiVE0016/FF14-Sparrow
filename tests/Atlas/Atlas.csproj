@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <NuGetAudit>false</NuGetAudit>
+    <DefineConstants Condition="'$(DataOnly)'!='true'">$(DefineConstants);MESH</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Condition="'$(DataOnly)'!='true'" Include="../../Sparrow/Atlas*.cs" Exclude="../../Sparrow/AtlasRuntime*.cs;../../Sparrow/AtlasGuidance.cs" />
+    <Reference Include="Lumina" HintPath="$(DALAMUD_HOME)/Lumina.dll" />
+    <Reference Include="Lumina.Excel" HintPath="$(DALAMUD_HOME)/Lumina.Excel.dll" />
+  </ItemGroup>
+</Project>

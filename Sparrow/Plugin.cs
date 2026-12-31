@@ -14,6 +14,7 @@ public sealed class Settings : IPluginConfiguration
 {
     public int Version { get; set; } = 1;
     public bool Avoid = true, UseSites = true, AllowIpc = true;
+    public bool RecordRoutes = true;
     public float Radius = 15f, Margin = 3f;
 }
 
@@ -30,6 +31,21 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly Drive drive;
     private readonly Scene scene = new();
     private readonly Terrain terrain;
+    private readonly Obstacles obstacles = new();
+    private Obstacles? GroundObstacles(Vector3 goal, long now, bool flag = false)
+    {
+        if (preview || shortPvp || boundGround) return null;
+        return obstacles.Bind(identity.ContentId,identity.CurrentWorld.RowId,zone,instance,goal,now,flag);
+    }
+    private bool surface;
+    private bool Swimming => !flags[ConditionFlag.Diving] && !flags[ConditionFlag.InFlight] &&
+        (flags[ConditionFlag.Swimming] || objects.LocalPlayer is {} swimmer && terrain.SwimPlane(swimmer.Position,out _));
+    private ITerrain LegTerrain(TravelMode mode)
+    {
+        surface = !boundGround && mode == TravelMode.Ground && Swimming;
+        return surface ? new WaterSurface(terrain,terrain.SwimPlane(position,out var feet)?feet.Y:position.Y,
+            atlasZone==zone?atlas:null) : terrain;
+    }
     private readonly ThreatSensor sensor;
     private readonly Settings settings;
     private readonly Stack<Action> unregister = new();
@@ -44,13 +60,54 @@ public sealed partial class Plugin : IDalamudPlugin
     private ulong actor, exclude, ticket, counter = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
     private bool external, open, disposed, preview, refresh, wasFlying;
     private string message = "请选择目标或在当前地图插旗";
-    private string? pending;
+    private sealed record LocalRequest(string Command,bool Panel);
+    private LocalRequest? pending;
     private Vector3 position;
+    private readonly RouteTrail trail = new();
+    private long nextTrack;
     private long savedAt;
-    private bool Busy => route?.State == Phase.Active;
+    private bool ActiveLeg => trip != null || route?.State == Phase.Active;
+    private bool Busy => personal != null || ActiveLeg;
+    private bool checkingPathfinder;
+    private string? pathfinderHold;
+    // The IPC binding lives with the host-specific travel activity adapter.
+    partial void ReadPathfinder(ref string? hold);
+    private string? PathfinderHold()
+    {
+        if (disposed || !framework.IsInFrameworkUpdateThread || checkingPathfinder)
+            return "等待核实导航状态";
+        string? hold = null;
+        checkingPathfinder = true;
+        try { ReadPathfinder(ref hold); }
+        finally { checkingPathfinder = false; }
+        return hold;
+    }
+
+    private void CheckNavigationOwner()
+    {
+        // Inspect on the framework thread, never in a movement hook or Draw.
+        pathfinderHold = open || Busy || pending != null || calculating != null || offered != null
+            ? PathfinderHold() : null;
+        if (pathfinderHold is not { } reason) return;
+        if (calculating != null || offered != null) DropCalculation();
+        if (preview && ActiveLeg) return;
+        if (ActiveLeg)
+        {
+            drive.Pause();
+            Finish(Phase.Cancelled, reason + "，快雀已让出移动");
+        }
+        if (personal is not { } goal) return;
+        // Retain the original destination without consuming a retry. Restart
+        // the normal stability window only after the other driver releases.
+        goal.Waiting = true;
+        goal.StableAt = -1;
+        goal.Reason = "快雀已让出移动";
+        message = "快雀已让出移动，目的地已保留";
+    }
     private bool Ready => !disposed && settings.AllowIpc && drive.Available && framework.IsInFrameworkUpdateThread &&
         client.IsLoggedIn && !client.IsPvP && client.TerritoryType != 0;
-    private bool Stable => client.IsLoggedIn && !client.IsPvP && !client.IsGPosing &&
+    private bool Stable => SceneStable && !client.IsPvP;
+    private bool SceneStable => client.IsLoggedIn && !client.IsGPosing &&
         !flags[ConditionFlag.BetweenAreas] && !flags[ConditionFlag.BetweenAreas51] &&
         !flags[ConditionFlag.LoggingOut] && !flags[ConditionFlag.Unconscious] &&
         !flags[ConditionFlag.OccupiedInQuestEvent] && !flags[ConditionFlag.OccupiedInCutSceneEvent] &&
@@ -58,9 +115,11 @@ public sealed partial class Plugin : IDalamudPlugin
 
     public Plugin(IDalamudPluginInterface pi, IFramework framework, IClientState client, IObjectTable objects,
         ICondition flags, IDataManager data, ICommandManager commands, ITargetManager targets,
-        IGameInteropProvider interop, IPluginLog log, IGameConfig config)
+        IGameInteropProvider interop, IPluginLog log, IGameConfig config, IPlayerState identity)
     {
         this.pi = pi;
+        this.identity = identity;
+        this.data = data;
         this.framework = framework;
         this.client = client;
         this.objects = objects;
@@ -69,16 +128,21 @@ public sealed partial class Plugin : IDalamudPlugin
         this.commands = commands;
         this.log = log;
         settings = pi.GetPluginConfig() as Settings ?? new();
+#if JOURNAL
+        JourneyJournal.Attach("Sparrow",()=>pi.GetPluginConfigDirectory());
+#endif
         terrain = new(scene);
         sensor = new(objects, data, client, flags);
         drive = new(framework, client, objects, flags, interop, log, config);
         try
         {
             var ready = pi.GetIpcProvider<bool>("Sparrow.Ready");
-            ready.RegisterFunc(() => Ready);
+            ready.RegisterFunc(() => Ready && PathfinderHold() == null);
             unregister.Push(ready.UnregisterFunc);
             var busy = pi.GetIpcProvider<bool>("Sparrow.Busy");
-            busy.RegisterFunc(() => Busy);
+            // This getter must not call Pathfinder.Travelling. While yielding,
+            // a saved destination is not a live movement reservation.
+            busy.RegisterFunc(() => ActiveLeg || personal != null && pathfinderHold == null);
             unregister.Push(busy.UnregisterFunc);
             var start = pi.GetIpcProvider<Vector3, float, int, ulong>("Sparrow.Start");
             start.RegisterFunc((target, tolerance, mode) => Ready && mode is >= 0 and <= 2
@@ -86,22 +150,25 @@ public sealed partial class Plugin : IDalamudPlugin
             unregister.Push(start.UnregisterFunc);
             var state = pi.GetIpcProvider<ulong, int>("Sparrow.State");
             state.RegisterFunc(id => !framework.IsInFrameworkUpdateThread || id == 0 ? 0 :
-                id == ticket && route != null ? (int)route.State : history.GetValueOrDefault(id));
+                id == ticket && ActiveLeg ? (int)Phase.Active : history.GetValueOrDefault(id));
             unregister.Push(state.UnregisterFunc);
             var driving = pi.GetIpcProvider<ulong, bool>("Sparrow.Driving");
             driving.RegisterFunc(id => framework.IsInFrameworkUpdateThread &&
-                route?.Driving(id, ticket, external, drive.Driving) == true);
+                (directSlide && Busy && id != 0 && id == ticket && external && drive.Driving ||
+                 route?.Driving(id, ticket, external, drive.Driving) == true));
             unregister.Push(driving.UnregisterFunc);
             var stop = pi.GetIpcProvider<ulong, bool>("Sparrow.Stop");
             stop.RegisterFunc(id =>
             {
-                if (!framework.IsInFrameworkUpdateThread || !Busy || !external || id == 0 || id != ticket) return false;
+                if (!framework.IsInFrameworkUpdateThread || !ActiveLeg || !external || id == 0 || id != ticket) return false;
                 Finish(Phase.Cancelled, "调用方已停止导航");
                 return true;
             });
             unregister.Push(stop.UnregisterFunc);
+            RegisterGround();
+            RegisterTravel();
             if (!commands.AddHandler("/sparrow", new CommandInfo(Command) {
-                HelpMessage = "打开导航。flag 旗标 · target 目标 · go X Y Z 坐标 · stop 停止" }))
+                HelpMessage = "打开导航。map 路线图 · flag 跨区旗标 · target 目标 · go X Y Z 坐标 · travel 区域号 X Y Z · stop 停止" }))
                 throw new InvalidOperationException("命令 /sparrow 已被占用。");
             unregister.Push(() => commands.RemoveHandler("/sparrow"));
             framework.Update += Update;
@@ -117,8 +184,12 @@ public sealed partial class Plugin : IDalamudPlugin
     private void Command(string cmd, string args)
     {
         args = args.Trim().ToLowerInvariant();
-        if (args != "stop") open = true;
-        if (args != "") pending = args;
+        if (args == "stop") { RequestStop(); return; }
+        open = true;
+        if (args=="replay") { OpenReplay(); return; }
+        replayMode=false;
+        if (args == "map") { mapOnly = true; ResetMapView(); }
+        else if (args != "") pending = new(args,false);
     }
 
     private TravelMode Natural => flags[ConditionFlag.Diving] ? TravelMode.Dive :
@@ -126,9 +197,10 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private unsafe void Request(string command)
     {
-        if (command == "stop") { if (Busy) Finish(Phase.Cancelled, "已停止导航"); return; }
         if (Busy) { message = "已有路线正在执行，请先停止"; return; }
-        if (!Stable || objects.LocalPlayer is not { } me) { message = "请在非 PvP 区域且角色可移动时使用"; return; }
+        if (!client.IsLoggedIn || client.IsPvP || client.TerritoryType == 0 || flags[ConditionFlag.LoggingOut] ||
+            flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] || objects.LocalPlayer is not { } me)
+        { message = "请在非 PvP 区域、角色和当前地图可核实时使用"; return; }
         Vector3 goal;
         ulong ignore = 0;
         float radius = 1.5f;
@@ -136,6 +208,8 @@ public sealed partial class Plugin : IDalamudPlugin
         var parts = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return;
         bool inspect = parts[0] == "preview";
+        if (!inspect && pathfinderHold != null)
+        { message = "快雀未启动，移动控制已让出"; return; }
         if (parts[0] == "fly") mode = TravelMode.Flight;
         string what = parts[0] is "fly" or "preview" ? parts.ElementAtOrDefault(1) ?? "target" : parts[0];
         switch (what)
@@ -152,21 +226,36 @@ public sealed partial class Plugin : IDalamudPlugin
                 var map = AgentMap.Instance();
                 if (map == null || map->FlagMarkerCount == 0) { message = "请先在当前地图插旗"; return; }
                 var flag = map->FlagMapMarkers[0];
-                if (flag.TerritoryId != client.TerritoryType) { message = "首版只支持同区域旗标"; return; }
                 var near = new Vector3(flag.XFloat, me.Position.Y, flag.YFloat);
-                if (!Valid(near) || !terrain.ProjectFlag(near, out goal))
+                if (flag.TerritoryId != client.TerritoryType)
+                {
+                    if (mode != TravelMode.Ground) { message = "跨区请先着陆，再使用前往旗标"; return; }
+                    if (inspect) Travel(flag.TerritoryId,near,radius,true,false,true);
+                    else Remember(flag.TerritoryId,near,radius,mode,travel:true,flag:true);
+                    return;
+                }
+                if (!inspect) { Remember(flag.TerritoryId,near,radius,mode,flag:true); return; }
+                if (!Valid(near) || !(mode == TravelMode.Flight
+                    ? terrain.FlightGoal(near, out goal) : PinFloor(near, out goal)))
                 { message = "无法确认旗标所在地面，请接近后重试或输入三维坐标"; return; }
-                if (mode == TravelMode.Flight) goal.Y += 1.8f;
                 break;
+            case "travel" when parts.Length == (inspect ? 6 : 5) && parts[0] != "fly":
+                if (!uint.TryParse(parts[^4], out var area) || !Number(parts[^3],out goal.X) ||
+                    !Number(parts[^2],out goal.Y) || !Number(parts[^1],out goal.Z))
+                { message = "/sparrow travel 区域号 X Y Z"; return; }
+                if (inspect) Travel(area,goal,radius,false,false,true);
+                else Remember(area,goal,radius,TravelMode.Ground,travel:true);
+                return;
             case "go" when parts.Length == (parts[0] == "go" ? 4 : 5):
                 if (!Number(parts[^3], out goal.X) || !Number(parts[^2], out goal.Y) || !Number(parts[^1], out goal.Z))
                 { message = "请输入有效的三维世界坐标"; return; }
                 break;
             default:
-                message = "/sparrow flag、target、go X Y Z 或 stop";
+                message = "/sparrow flag、target、go X Y Z、travel 区域号 X Y Z 或 stop";
                 return;
         }
-        Begin(goal, radius, mode, false, inspect, ignore);
+        if (inspect) Begin(goal, radius, mode, false, true, ignore);
+        else Remember(client.TerritoryType,goal,radius,mode,ignore:ignore);
         static bool Number(string s, out float number) =>
             float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out number);
     }
@@ -174,18 +263,26 @@ public sealed partial class Plugin : IDalamudPlugin
     private static bool Valid(Vector3 p) => float.IsFinite(p.LengthSquared()) && p.LengthSquared() < 10000 * 10000;
     private ThreatMap Capture() => sensor.Capture(settings.Avoid, settings.Radius, settings.Margin, exclude, settings.UseSites);
 
-    private ulong Begin(Vector3 target, float tolerance, TravelMode mode, bool ipc, bool inspect, ulong excluded)
+    private ulong Begin(Vector3 target, float tolerance, TravelMode mode, bool ipc, bool inspect, ulong excluded,
+        IReadOnlyList<Vector3>? submitted = null, bool pvp = false)
     {
-        if (Busy || disposed || !framework.IsInFrameworkUpdateThread) return 0;
-        if (!Stable || !scene.Ready || objects.LocalPlayer is not { IsDead: false } me ||
+        if (ActiveLeg || personal != null && (ipc || inspect) || disposed || !framework.IsInFrameworkUpdateThread) return 0;
+        if (ipc && PathfinderHold() != null) return 0;
+        if (!SceneStable || client.IsPvP != pvp || (pvp && (!ipc || submitted == null)) ||
+            !scene.Ready || objects.LocalPlayer is not { IsDead: false } me ||
             !Valid(target) || !Valid(me.Position) || !float.IsFinite(tolerance) || tolerance is < .1f or > 50f)
         { message = "场景或坐标不可用"; return 0; }
+        if (!inspect && drive.Manual) { message = "玩家正在控制移动"; return 0; }
         if (!inspect && (!drive.Available || mode == TravelMode.Ground && Natural != mode ||
             mode == TravelMode.Dive && !flags[ConditionFlag.Diving] ||
             mode == TravelMode.Flight && (!flags[ConditionFlag.Mounted] || flags[ConditionFlag.Diving])))
         { message = !drive.Available ? drive.Status : "飞行需先骑乘，水下导航需先潜水"; return 0; }
+        DropCalculation();
+        shortPvp = pvp;
+        boundGround = submitted != null;
+        directSlide = false;
         exclude = excluded;
-        risk = Capture();
+        risk = boundGround ? ThreatMap.Empty : Capture();
         position = me.Position;
         zone = client.TerritoryType;
         instance = client.Instance;
@@ -196,24 +293,95 @@ public sealed partial class Plugin : IDalamudPlugin
         wasFlying = flags[ConditionFlag.InFlight];
         wait = new();
         waitingForScene = false;
-        route = new(terrain, position, target, tolerance, mode, risk, Environment.TickCount64, inspect);
+        if (trail.Observe(actor, zone, instance, position, Environment.TickCount64)) ResetMapView();
+        var localTerrain = LegTerrain(mode);
+        var now = Environment.TickCount64;
+        route = new(localTerrain, position, target, tolerance, mode, risk, now, inspect, submitted,
+            mode == TravelMode.Ground ? GroundObstacles(target,now) : null);
         activity.Set(!inspect);
         ticket = ++counter;
+#if JOURNAL
+        if(!inspect && settings.RecordRoutes)
+        {
+            JourneyJournal.Navigation(ticket,pvp?"战场短程":boundGround?"指定路段":mode==TravelMode.Flight?"飞行":mode==TravelMode.Dive?"潜水":surface?"水面":"地面");
+            RecordLocalRequest();
+        }
+#endif
         message = route.Status;
         return ticket;
     }
 
     private void Finish(Phase state, string reason)
     {
+        RecordRoute(state,reason);
+#if JOURNAL
+        if(!preview && JourneyJournal.Active)
+            JourneyJournal.End(state==Phase.Arrived?"导航到达":state==Phase.Cancelled?"导航让出":"导航受阻",reason,state==Phase.Failed);
+#endif
+        // A caller can release an individual ticket before retrying the
+        // same trip. Only physical observations survive, never its controls.
+        if (state == Phase.Arrived && !preview && !boundGround) obstacles.Clear();
+        if (personal is { Mode:TravelMode.Flight } flight && (wasFlying || drive.JumpSent))
+            flight.RequireAirborne = true;
+        if (personal is { } pendingRoute && state != Phase.Arrived)
+        {
+            long now = Environment.TickCount64;
+            pendingRoute.Defer(now,reason,state == Phase.Failed);
+            reason = pendingRoute.Status(now);
+        }
         drive.Stop();
         activity.Dispose();
         message = reason;
-        if (route == null) return;
-        route.End(state, reason);
+        if (trip == null && route == null) return;
+        trip = null;
+        shortPvp = boundGround = directSlide = false;
+        route?.End(state, reason);
         history[ticket] = (int)state;
         recent.Enqueue(ticket);
         if (recent.Count > 16) history.Remove(recent.Dequeue());
-        log.Information("[SPARROW] {Mode} {Status}，重选 {Replans} 次，{Risk}", route.Mode, reason, route.Replans, risk.Summary);
+        if (state == Phase.Failed)
+        {
+            // Distances only. Keep housing addresses, exact points and player
+            // identifiers out of the failure log.
+            if (route != null)
+                log.Information("[SPARROW] 区域 {Zone} · 起终直距 {Start:F0} 米 · 余距 {Remaining:F0} 米 · {Failure}",
+                    zone,route.InitialDistance,Vector3.Distance(position,route.Goal),reason);
+            else log.Information("[SPARROW] 区域 {Zone} · {Failure}",zone,reason);
+        }
+        else log.Information("[SPARROW] {Mode} {Status}，重选 {Replans} 次，{Risk}", route?.Mode ?? TravelMode.Ground, reason, route?.Replans ?? 0, risk.Summary);
+        if (personal == null) return;
+        if (state == Phase.Arrived) { personal = null; return; }
+        route = null;
+        risk = ThreatMap.Empty;
+    }
+
+    private void TrackPlayer(long now)
+    {
+        if (now < nextTrack) return;
+        nextTrack = now + 100;
+        var reset = !client.IsLoggedIn || client.IsPvP || client.TerritoryType == 0 ||
+            flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] || flags[ConditionFlag.LoggingOut];
+        if (reset) trail.Clear();
+        else if (objects.LocalPlayer is { } player && Valid(player.Position))
+        {
+            // Let Update finish the old ticket before observing a different owner.
+            if (ActiveLeg && (actor != player.GameObjectId || zone != client.TerritoryType || instance != client.Instance))
+            {
+                nextTrack = 0;
+                return;
+            }
+            reset = trail.Observe(player.GameObjectId, client.TerritoryType, client.Instance, player.Position, now);
+        }
+        if (!reset) return;
+        ResetMapView();
+        // IPC completion is stored separately in history. Never cancel an
+        // active request here, or mix the old area's snapshot into a new map.
+        if (!Busy && route != null)
+        {
+            route = null;
+            risk = ThreatMap.Empty;
+            message = "请选择目标或在当前地图插旗";
+        }
     }
 
     private void Update(IFramework _)
@@ -221,15 +389,40 @@ public sealed partial class Plugin : IDalamudPlugin
         try
         {
             long now = Environment.TickCount64;
+            if (Interlocked.Exchange(ref stopRequested,0) != 0) { StopRequested(); return; }
+            CheckNavigationOwner();
+            if (obstacles.Bound)
+            {
+                if (!client.IsLoggedIn || client.IsPvP || flags[ConditionFlag.LoggingOut] ||
+                    flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51]) obstacles.Clear();
+                else obstacles.Check(identity.ContentId,identity.CurrentWorld.RowId,client.TerritoryType,client.Instance,now);
+                if (!ActiveLeg && obstacles.Empty) obstacles.Clear();
+            }
             if (savedAt != 0 && now >= savedAt) { savedAt = 0; pi.SavePluginConfig(settings); }
-            if (Interlocked.Exchange(ref pending, null) is { } request) Request(request);
+            ReportZone();
+            UpdateAtlas(now);
+            ReadMaps();
+            TickCalculation(now);
+            if (Interlocked.Exchange(ref pending, null) is { } request)
+            {
+                var previous=personal;
+                Request(request.Command);
+                if(personal!=null && previous!=personal) personal.Panel=request.Panel;
+            }
+            TrackPlayer(now);
+            if (pathfinderHold != null && !preview) return;
+            if (TickPersonal(now)) return;
+            // TickTravel may consume a whole frame while changing territories.
+            // Check even a short takeover before entering that wait.
+            if (Busy && !preview && drive.Manual) { Finish(Phase.Cancelled, drive.InterruptReason); return; }
+            if (trip != null && TickTravel(trip, now)) return;
             if (!Busy || route == null) return;
             var me = objects.LocalPlayer;
             if (zone != client.TerritoryType || instance != client.Instance)
             { Finish(Phase.Cancelled, "区域或副本实例已切换"); return; }
             if (me == null || me.IsDead || me.GameObjectId != actor)
             { Finish(Phase.Cancelled, me == null ? "角色暂不可用" : me.IsDead ? "角色已倒下" : "角色已更换"); return; }
-            if (!Stable)
+            if (!SceneStable || client.IsPvP != shortPvp)
             {
                 string cause = !client.IsLoggedIn || flags[ConditionFlag.LoggingOut] ? "退出游戏" :
                     client.IsPvP ? "进入 PvP" : client.IsGPosing ? "集体动作" :
@@ -240,23 +433,36 @@ public sealed partial class Plugin : IDalamudPlugin
                 return;
             }
             if (external && !settings.AllowIpc) { Finish(Phase.Cancelled, "已关闭外部导航"); return; }
-            if (!preview && drive.Manual) { Finish(Phase.Cancelled, "玩家已接管移动"); return; }
             position = me.Position;
+            if (directSlide) { Slide(now); return; }
+            if (boundGround && (Swimming || Natural != TravelMode.Ground || shortPvp && now >= shortDeadline))
+            { Finish(Phase.Cancelled,"短程引导已到期"); return; }
             bool flying = flags[ConditionFlag.InFlight];
             bool landed = wasFlying && !flying && route.Mode == TravelMode.Flight;
             long paused = wait.Duration(now);
-            var sceneStep = wait.Tick(scene.State, now);
+            var sceneState = scene.State;
+            recordedScene=sceneState;
+            var sceneStep = wait.Tick(sceneState, now);
             if (landed && sceneStep is SceneStep.Pause or SceneStep.Brief or SceneStep.TimedOut)
-            { Finish(Phase.Cancelled, "已着陆，停止飞行导航"); return; }
+            { Finish(Phase.Failed, "已着陆，停止飞行导航"); return; }
+            if (sceneState == SceneState.Streaming && !wait.Lost && sceneStep is SceneStep.Brief or SceneStep.Pause &&
+                paused < SceneWait.GroundGraceMs && !preview && !refresh && !boundGround && !shortPvp &&
+                route.Mode == TravelMode.Ground && !surface && !Swimming && Natural == TravelMode.Ground &&
+                trip is not { Crossing:true } && !flags[ConditionFlag.InCombat] && !flags[ConditionFlag.Mounted] &&
+                !flags[ConditionFlag.Jumping] && !flags[ConditionFlag.Jumping61] && drive.Driving)
+            {
+                long until = route.GroundDeadline(position,Capture(),now,paused);
+                if (until > now) { drive.LimitGround(until); return; }
+            }
             switch (sceneStep)
             {
                 case SceneStep.Brief:
                     if (!preview && !refresh && wasFlying && flying && route.CanCoast(position, Capture(), now))
                         drive.LimitFlight(wait.Deadline);
-                    else drive.Stop();
+                    else drive.Pause();
                     return;
                 case SceneStep.Pause:
-                    drive.Stop();
+                    drive.Pause();
                     if (paused == 0 || !waitingForScene)
                     {
                         waitingForScene = true;
@@ -268,30 +474,86 @@ public sealed partial class Plugin : IDalamudPlugin
                     Finish(Phase.Failed, Scene.PendingReason() + "，场景持续或反复不可用，交还调用方重新选路");
                     return;
                 case SceneStep.Resume:
-                    refresh = true;
-                    log.Information("[SPARROW] 场景恢复，等待 {Pause} 毫秒，从当前位置重算", paused);
+                    // A short counter pulse does not invalidate every verified
+                    // turn or a search in progress. Check the next leg first.
+                    refresh |= wait.Lost || paused > 600 || route.Mode != TravelMode.Ground || surface;
+                    if (waitingForScene) log.Information("[SPARROW] 场景恢复，等待 {Pause} 毫秒，复核前路", paused);
                     break;
             }
             waitingForScene = false;
-            risk = Capture();
-            if (refresh || route.Mode == TravelMode.Flight && !wasFlying && flying)
-            {
-                route.Refresh(position, risk, now);
-                refresh = false;
-            }
+            risk = boundGround ? ThreatMap.Empty : Capture();
+            bool airborne=flags[ConditionFlag.Jumping] || flags[ConditionFlag.Jumping61];
+            bool swimmingNow=!boundGround && route.Mode==TravelMode.Ground && Swimming;
+            if(route.ShoreJump && !swimmingNow && !airborne && !terrain.DryFooting(position))
+                airborne=true;
+            bool changeSurface = !boundGround && route.Mode == TravelMode.Ground && swimmingNow != surface &&
+                !(airborne && (route.ShoreJump || route.DropJump && !flags[ConditionFlag.Swimming]));
+            bool revalidate = sceneStep is SceneStep.Revalidate or SceneStep.Resume || boundGround && refresh;
+            if (changeSurface || !boundGround && refresh && !route.DropJump || route.Mode == TravelMode.Flight && !wasFlying && flying)
+                route.Refresh(position, risk, now, changeSurface ? LegTerrain(route.Mode) : null);
+            refresh = false;
             wasFlying = flying;
-            route.Tick(position, risk, now, sceneStep == SceneStep.Revalidate);
+            bool canCross = !preview && !boundGround && !shortPvp && !flying &&
+                route.Mode==TravelMode.Ground && trip?.Stage!=Segment.Enter &&
+                !flags[ConditionFlag.Diving] && !flags[ConditionFlag.InCombat] &&
+                !flags[ConditionFlag.CarryingItem] && !flags[ConditionFlag.CarryingObject];
+            route.AllowWaterEntry=canCross && !surface;
+            route.Mounted=flags[ConditionFlag.Mounted];
+            route.AllowDrop=canCross && !surface && drive.CanJumpDown;
+            bool canJump=canCross && (surface || !route.Mounted || route.AllowDrop || route.DropJump);
+            bool wasJumping=route.JumpActive;
+            if(!route.UpdateJump(canJump?scene:null,airborne,position,risk,now))
+            {
+                if(wasJumping) log.Information("[SPARROW] {Result}",route.Status);
+                if(airborne && !surface && !boundGround && !preview && route.Mode==TravelMode.Ground)
+                {
+                    // Walking off a lip can raise Jumping too. Keep the checked
+                    // direction, but don't consume a waypoint or arrive in air.
+                    if(route.EnteringWater && route.Aim is {} inlet) drive.Aim(position,inlet,route.Mode,shortPvp);
+                    else drive.Pause();
+                    return;
+                }
+                PlanArea(now);
+                route.Tick(position, risk, now, revalidate, paused);
+            }
             message = route.Status;
-            if (!Busy) { Finish(route.State, message); return; }
-            if (landed) { Finish(Phase.Cancelled, "已着陆，停止飞行导航"); return; }
-            if (preview || route.Aim is not { } next) { drive.Stop(); return; }
-            if (!drive.Aim(position, next, route.Mode))
+            if (route.State != Phase.Active) { EndLeg(now); return; }
+            if (landed) { Finish(Phase.Failed, "已着陆，停止飞行导航"); return; }
+            if (trip is { Crossing:true } crossing)
+                message = $"步行 {zone} → {crossing.Gate.To} · 目的地 {crossing.Destination} · {message}";
+            if (preview || route.Aim is not { } next) { drive.Pause(); return; }
+            if (!drive.Aim(position, next, route.Mode, shortPvp))
+            {
+                if(route.DropJump && airborne && !drive.Manual) { drive.Pause();return; }
                 Finish(drive.Manual ? Phase.Cancelled : Phase.Failed, drive.Status);
+            }
+            else if(route.JumpRequested)
+            {
+                bool sent=drive.TryGroundJump(route.ShoreJump?terrain:null,route.DropJump);
+                route.JumpDispatched(sent,position,risk,now);
+                if(!sent) drive.Pause();
+                message=route.Status;
+                log.Information("[SPARROW] {Jump}",message);
+            }
         }
         catch (Exception ex)
         {
-            Finish(Phase.Failed, "场景读取异常，已停止");
+            DropCalculation();
+            if (ActiveLeg) Finish(Phase.Failed, "场景读取异常，已停止");
+            else if (personal is { } goal) goal.Defer(Environment.TickCount64,"等待场景读取恢复",true);
             log.Warning("[SPARROW] {Error}", ex.GetType().Name);
+        }
+        finally
+        {
+            RecordRoute();
+#if JOURNAL
+            if(personal!=null && !ActiveLeg && settings.RecordRoutes && JourneyJournal.Enabled)
+            {
+                var source=drive.ConsumeSource(out var jump,true);
+                if(jump) JourneyJournal.Note("玩家按下跳跃键","自主导航等待恢复期间",source:source);
+            }
+            JourneyJournal.Pulse();
+#endif
         }
     }
 
@@ -299,6 +561,15 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         if (disposed) return;
         disposed = true;
+        ReleaseAtlas();
+        obstacles.Clear();
+        personal = null;
+        if (ActiveLeg) Finish(Phase.Cancelled,"导航已卸载");
+        archive?.Dispose();
+#if JOURNAL
+        JourneyJournal.Close();
+#endif
+        DropCalculation();
         framework.Update -= Update;
         pi.UiBuilder.Draw -= Draw;
         pi.UiBuilder.OpenMainUi -= Open;

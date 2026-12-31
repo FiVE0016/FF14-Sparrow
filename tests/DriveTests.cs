@@ -15,6 +15,17 @@ internal static class DriveTests
               SelectInput(true, false, true, true) == Input.Preserve, "Typing never cancels a route or overwrites active input");
         check(SelectInput(true, true, false, false) == Input.Manual, "Mouse, gamepad and autorun win during text entry");
 
+        var control = new Takeover();
+        control.Observe(100, true);
+        check(control.Held(100) && control.Held(1800), "Native takeover survives a delayed framework update");
+        control.Acknowledge();
+        check(!control.Held(1800), "Only ending the interrupted session acknowledges takeover");
+        control.Observe(2000, true);
+        control.Acknowledge();
+        check(control.Held(2449) && !control.Held(2450), "Stopping immediately still leaves a short manual input guard");
+        control.Observe(3000, false);
+        check(control.Held(3001) && !control.Held(3450), "Manual input while idle cannot latch forever");
+
         check(TryAxes(new(0, 40, 1), 0, false, out var x, out var z, out var pitch) &&
               x == 0 && z == 1 && pitch == 0, "Ground input ignores height");
         check(TryAxes(Vector3.UnitX, MathF.PI / 2, false, out x, out z, out _) &&

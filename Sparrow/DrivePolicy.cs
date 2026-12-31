@@ -7,12 +7,40 @@ internal static class DrivePolicy
 {
     internal enum Input { Unavailable, Free, Manual, Preserve }
 
+    // Autorun and a nonzero original movement buffer have no provenance.
+    // Never infer a player action just because a controller moved.
+    [Flags]
+    internal enum Evidence { None=0, Control=1, Output=2, External=4 }
+    internal static string Source(Evidence seen) => seen switch
+    {
+        Evidence.Output => "SPARROW",
+        Evidence.Control or (Evidence.Control | Evidence.External) => "玩家输入",
+        Evidence.None or Evidence.External => "来源未明",
+        _ => "混合输入"
+    };
+
     // A non-zero native sample is never ours to overwrite. Typing can produce
     // transient key states without signalling that navigation should end.
     internal static Input SelectInput(bool typing, bool direct, bool key, bool axes)
     {
         if (direct || !typing && (key || axes)) return Input.Manual;
         return axes ? Input.Preserve : Input.Free;
+    }
+
+    // The input hook can fire between two framework ticks. A stalled frame
+    // must not expire the only observation of a player taking control.
+    internal sealed class Takeover
+    {
+        private volatile bool pending;
+        private long until;
+
+        internal bool Held(long now) => pending || now < until;
+        internal void Observe(long now, bool fromHook)
+        {
+            until = now + 450;
+            if (fromHook) pending = true;
+        }
+        internal void Acknowledge() => pending = false;
     }
 
     // Heading zero points along +Z. Native air input expects pitch in radians,

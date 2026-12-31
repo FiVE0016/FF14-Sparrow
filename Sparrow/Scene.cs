@@ -32,8 +32,15 @@ internal sealed unsafe class Scene : IProbe
         return $"地形加载中（{bg->LoadInProgressCounter}）";
     }
     public bool Cast(Vector3 origin, Vector3 direction, float distance, out Vector3? hit)
+        => Ray(origin,direction,distance,out hit,out _);
+
+    public bool Support(Vector3 top,float depth,out Vector3? hit,out bool water)
+        => Ray(top,-Vector3.UnitY,depth,out hit,out water);
+
+    private static bool Ray(Vector3 origin,Vector3 direction,float distance,out Vector3? hit,out bool water)
     {
         hit = null;
+        water = false;
         var bg = Read(out _);
         if (bg == null || !float.IsFinite(direction.LengthSquared())) return false;
         var filter = new RaycastMaterialFilter { Mask = 0x2000, Value = 0x2000 };
@@ -41,6 +48,7 @@ internal sealed unsafe class Scene : IProbe
         if (!bg->RaycastMaterialFilter(&result, &origin, &direction, distance, 1, (int*)&filter)) return true;
         if (!float.IsFinite(result.Point.LengthSquared())) return false;
         hit = result.Point;
+        water = direction.Y < -.99f && AtlasTriangle.WaterLayer(result.Material,result.V1,result.V2,result.V3);
         return true;
     }
 }

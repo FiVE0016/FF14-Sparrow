@@ -8,9 +8,11 @@ internal enum SceneStep { Navigate, Brief, Revalidate, Pause, Resume, TimedOut }
 internal sealed class SceneWait
 {
     internal const int GraceMs = 80;
+    internal const int GroundGraceMs = 220;
     private long since = -1, lastResume = -1, loadDebt;
     private int pauses;
     private bool paused;
+    internal bool Lost { get; private set; }
     internal long Duration(long now) => since < 0 ? 0 : now - since;
     internal long Deadline => since + GraceMs;
 
@@ -24,7 +26,9 @@ internal sealed class SceneWait
             else loadDebt = Math.Max(0, loadDebt - stable / 2);
             since = now;
             paused = false;
+            Lost = false;
         }
+        Lost |= state == SceneState.Missing;
         long elapsed = Duration(now);
         if (elapsed >= 4500 || loadDebt + elapsed >= 4500) return SceneStep.TimedOut;
         if (!paused && (state == SceneState.Missing || elapsed >= GraceMs))
