@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Sparrow/Contracts.cs;../Sparrow/SceneWait.cs;../Sparrow/Planner*.cs;../Sparrow/ThreatMap.cs;../Sparrow/RouteSession.cs;../Sparrow/DrivePolicy.cs;../Sparrow/Terrain.cs" />
+  </ItemGroup>
+</Project>

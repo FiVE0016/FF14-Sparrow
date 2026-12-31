@@ -1,0 +1,14 @@
+{
+  "RepoUrl": "https://github.com/FiVE0016/FF14-Sparrow",
+  "IconUrl": "https://raw.githubusercontent.com/FiVE0016/FF14-Sparrow/main/Sparrow/images/icon.png",
+  "Author": "FiVE0016",
+  "Name": "SPARROW",
+  "InternalName": "Sparrow",
+  "AssemblyVersion": "0.1.0.1",
+  "Punchline": "同地图自动寻路，提前绕开沿途敌人。",
+  "Description": "输入 /sparrow 规划路线，查看沿途威胁并调节避怪距离。支持目标、旗标和坐标。/sparrow stop 停止。仇恨范围为估算，无法保证完全不引怪。支持 WAYFINDER 同区导航，场景加载时暂停并自动续行。",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "LoadPriority": 0,
+  "Tags": ["SPARROW","导航","避怪"]
+}
