@@ -1,30 +1,44 @@
 namespace Sparrow;
 
-internal enum SceneStep { Navigate, Pause, Resume, TimedOut }
+internal enum SceneState { Ready, Streaming, Missing }
+internal enum SceneStep { Navigate, Brief, Revalidate, Pause, Resume, TimedOut }
 
-// Streaming terrain can be absent briefly several times on one long flight.
-// Never reuse an old movement vector while collision data is unavailable.
+// A loading counter may pulse for a single frame during normal flight.
+// Lost scene infrastructure is different: never bridge that gap.
 internal sealed class SceneWait
 {
-    private long since = -1, lastResume = -1;
+    internal const int GraceMs = 80;
+    private long since = -1, lastResume = -1, loadDebt;
     private int pauses;
+    private bool paused;
     internal long Duration(long now) => since < 0 ? 0 : now - since;
+    internal long Deadline => since + GraceMs;
 
-    internal SceneStep Tick(bool ready, long now)
+    internal SceneStep Tick(SceneState state, long now)
     {
-        if (ready)
-        {
-            if (since < 0) return SceneStep.Navigate;
-            lastResume = now;
-            since = -1;
-            return SceneStep.Resume;
-        }
+        if (state == SceneState.Ready && since < 0) return SceneStep.Navigate;
         if (since < 0)
         {
-            if (lastResume < 0 || now - lastResume >= 2000) pauses = 0;
-            ++pauses;
+            long stable = now - lastResume;
+            if (lastResume < 0 || stable >= 2000) { pauses = 0; loadDebt = 0; }
+            else loadDebt = Math.Max(0, loadDebt - stable / 2);
             since = now;
+            paused = false;
         }
-        return Duration(now) >= 4500 || pauses > 8 ? SceneStep.TimedOut : SceneStep.Pause;
+        long elapsed = Duration(now);
+        if (elapsed >= 4500 || loadDebt + elapsed >= 4500) return SceneStep.TimedOut;
+        if (!paused && (state == SceneState.Missing || elapsed >= GraceMs))
+        {
+            paused = true;
+            if (++pauses > 8) return SceneStep.TimedOut;
+        }
+        if (state != SceneState.Ready) return paused ? SceneStep.Pause : SceneStep.Brief;
+
+        // Charge by duration, not frame count. A healthy interval pays back
+        // short gaps, but sustained flicker still releases the provider.
+        loadDebt += elapsed;
+        lastResume = now;
+        since = -1;
+        return paused ? SceneStep.Resume : SceneStep.Revalidate;
     }
 }

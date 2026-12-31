@@ -38,6 +38,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private ThreatMap risk = ThreatMap.Empty;
     private RouteSession? route;
     private SceneWait wait = new();
+    private bool waitingForScene;
     private readonly TravelActivity activity = new("Sparrow");
     private uint zone, instance;
     private ulong actor, exclude, ticket, counter = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
@@ -87,6 +88,10 @@ public sealed partial class Plugin : IDalamudPlugin
             state.RegisterFunc(id => !framework.IsInFrameworkUpdateThread || id == 0 ? 0 :
                 id == ticket && route != null ? (int)route.State : history.GetValueOrDefault(id));
             unregister.Push(state.UnregisterFunc);
+            var driving = pi.GetIpcProvider<ulong, bool>("Sparrow.Driving");
+            driving.RegisterFunc(id => framework.IsInFrameworkUpdateThread &&
+                route?.Driving(id, ticket, external, drive.Driving) == true);
+            unregister.Push(driving.UnregisterFunc);
             var stop = pi.GetIpcProvider<ulong, bool>("Sparrow.Stop");
             stop.RegisterFunc(id =>
             {
@@ -190,6 +195,7 @@ public sealed partial class Plugin : IDalamudPlugin
         refresh = false;
         wasFlying = flags[ConditionFlag.InFlight];
         wait = new();
+        waitingForScene = false;
         route = new(terrain, position, target, tolerance, mode, risk, Environment.TickCount64, inspect);
         activity.Set(!inspect);
         ticket = ++counter;
@@ -236,13 +242,24 @@ public sealed partial class Plugin : IDalamudPlugin
             if (external && !settings.AllowIpc) { Finish(Phase.Cancelled, "已关闭外部导航"); return; }
             if (!preview && drive.Manual) { Finish(Phase.Cancelled, "玩家已接管移动"); return; }
             position = me.Position;
+            bool flying = flags[ConditionFlag.InFlight];
+            bool landed = wasFlying && !flying && route.Mode == TravelMode.Flight;
             long paused = wait.Duration(now);
-            switch (wait.Tick(scene.Ready, now))
+            var sceneStep = wait.Tick(scene.State, now);
+            if (landed && sceneStep is SceneStep.Pause or SceneStep.Brief or SceneStep.TimedOut)
+            { Finish(Phase.Cancelled, "已着陆，停止飞行导航"); return; }
+            switch (sceneStep)
             {
+                case SceneStep.Brief:
+                    if (!preview && !refresh && wasFlying && flying && route.CanCoast(position, Capture(), now))
+                        drive.LimitFlight(wait.Deadline);
+                    else drive.Stop();
+                    return;
                 case SceneStep.Pause:
                     drive.Stop();
-                    if (paused == 0)
+                    if (paused == 0 || !waitingForScene)
                     {
+                        waitingForScene = true;
                         message = Scene.PendingReason() + "，暂停移动并保留路线";
                         log.Information("[SPARROW] {Status}", message);
                     }
@@ -255,16 +272,15 @@ public sealed partial class Plugin : IDalamudPlugin
                     log.Information("[SPARROW] 场景恢复，等待 {Pause} 毫秒，从当前位置重算", paused);
                     break;
             }
+            waitingForScene = false;
             risk = Capture();
-            bool flying = flags[ConditionFlag.InFlight];
             if (refresh || route.Mode == TravelMode.Flight && !wasFlying && flying)
             {
                 route.Refresh(position, risk, now);
                 refresh = false;
             }
-            bool landed = wasFlying && !flying && route.Mode == TravelMode.Flight;
             wasFlying = flying;
-            route.Tick(position, risk, now);
+            route.Tick(position, risk, now, sceneStep == SceneStep.Revalidate);
             message = route.Status;
             if (!Busy) { Finish(route.State, message); return; }
             if (landed) { Finish(Phase.Cancelled, "已着陆，停止飞行导航"); return; }

@@ -9,22 +9,41 @@ void Check(bool ok, string name)
     Console.WriteLine($"PASS {name}");
 }
 var wait = new SceneWait();
-Check(wait.Tick(true, 0) == SceneStep.Navigate, "ready immediately");
-Check(wait.Tick(false, 10) == SceneStep.Pause && wait.Tick(false, 4509) == SceneStep.Pause, "keeps ticket while streaming");
-Check(wait.Tick(true, 4510) == SceneStep.Resume && wait.Tick(true, 4511) == SceneStep.Navigate, "replan once after streaming");
-Check(wait.Tick(false, 7600) == SceneStep.Pause && wait.Tick(false, 12100) == SceneStep.TimedOut, "stuck scene releases provider");
+Check(wait.Tick(SceneState.Ready, 0) == SceneStep.Navigate, "ready immediately");
+Check(wait.Tick(SceneState.Missing, 10) == SceneStep.Pause && wait.Tick(SceneState.Missing, 4509) == SceneStep.Pause, "keeps ticket while streaming");
+Check(wait.Tick(SceneState.Ready, 4509) == SceneStep.Resume && wait.Tick(SceneState.Ready, 4511) == SceneStep.Navigate, "replan once after streaming");
+Check(wait.Tick(SceneState.Missing, 7600) == SceneStep.Pause && wait.Tick(SceneState.Missing, 12100) == SceneStep.TimedOut, "stuck scene releases provider");
 wait = new();
 for (int n = 0; n < 8; n++)
 {
-    Check(wait.Tick(false, n * 200) == SceneStep.Pause, "short streaming gap");
-    Check(wait.Tick(true, n * 200 + 50) == SceneStep.Resume, "short streaming resume");
+    Check(wait.Tick(SceneState.Missing, n * 200) == SceneStep.Pause, "short streaming gap");
+    Check(wait.Tick(SceneState.Ready, n * 200 + 50) == SceneStep.Resume, "short streaming resume");
 }
-Check(wait.Tick(false, 1600) == SceneStep.TimedOut, "rapid flicker cannot hold forever");
+Check(wait.Tick(SceneState.Missing, 1600) == SceneStep.TimedOut, "rapid flicker cannot hold forever");
 wait = new();
 for (int n = 0; n < 16; n++)
 {
-    Check(wait.Tick(false, n * 5000) == SceneStep.Pause && wait.Tick(true, n * 5000 + 35) == SceneStep.Resume, "long flight with terrain streaming");
+    Check(wait.Tick(SceneState.Missing, n * 5000) == SceneStep.Pause && wait.Tick(SceneState.Ready, n * 5000 + 35) == SceneStep.Resume, "long flight with terrain streaming");
 }
+wait = new();
+bool held = true;
+for (int n = 0; n < 60; ++n)
+    held &= wait.Tick(SceneState.Streaming, n * 200) == SceneStep.Brief &&
+            wait.Tick(SceneState.Ready, n * 200 + 16) == SceneStep.Revalidate;
+Check(held, "isolated loading frames never trigger repeated replans or provider loss");
+Check(wait.Tick(SceneState.Streaming, 12000) == SceneStep.Brief && wait.Deadline == 12080 &&
+      wait.Tick(SceneState.Streaming, 12079) == SceneStep.Brief &&
+      wait.Tick(SceneState.Streaming, 12080) == SceneStep.Pause &&
+      wait.Tick(SceneState.Ready, 12300) == SceneStep.Resume, "overdue loading stops steering before a single replan");
+wait = new();
+Check(wait.Tick(SceneState.Streaming, 1) == SceneStep.Brief && wait.Tick(SceneState.Missing, 2) == SceneStep.Pause &&
+      wait.Tick(SceneState.Streaming, 3) == SceneStep.Pause, "lost scene immediately ends grace");
+wait = new();
+bool expired = false;
+for (int n = 0; n < 120 && !expired; ++n)
+    expired = wait.Tick(SceneState.Streaming, n * 76) == SceneStep.TimedOut ||
+              wait.Tick(SceneState.Ready, n * 76 + 60) == SceneStep.TimedOut;
+Check(expired, "dense short flicker eventually releases provider");
 PlannerTests.Run(Check);
 ThreatTests.Run(Check);
 DriveTests.Run(Check);
@@ -46,9 +65,27 @@ void Plan(RouteSession session, Vector3 pos, IRisk risk, ref long now)
     for (int j=0; j<300 && session.State == Phase.Active && !session.Aim.HasValue; ++j)
         session.Tick(pos,risk,now+=16);
 }
+var airborne = new RouteSession(terrain, zero, X*30,1,TravelMode.Flight,free,0);
+long elapsed = 0;
+Check(!airborne.CanCoast(zero,free,0), "unplanned flight cannot coast");
+Check(!airborne.Driving(1,1,true,true), "planning is not movement");
+Plan(airborne,zero,free,ref elapsed);
+Check(airborne.Driving(1,1,true,true) && !airborne.Driving(1,2,true,true) &&
+      !airborne.Driving(0,0,true,true) && !airborne.Driving(1,1,false,true) &&
+      !airborne.Driving(1,1,true,false), "driving only acknowledges a live external command with the right ticket");
+var segment = airborne.Aim;
+Check(segment.HasValue && airborne.CanCoast(zero,free,elapsed+20), "verified flight segment can finish a brief pulse");
+Check(!airborne.CanCoast(segment!.Value,free,elapsed+20) && !airborne.CanCoast(Vector3.UnitZ,free,elapsed+20) &&
+      !airborne.CanCoast(zero,free,elapsed+221), "no coasting across a turn, deviation or stale check");
+Check(!airborne.CanCoast(zero,danger,elapsed+20), "new threats stop coasting immediately");
+airborne.Tick(zero,free,elapsed+=32, true);
+Check(airborne.Aim == segment && airborne.Replans == 0, "valid route kept after short loading");
+airborne.Tick(zero,danger,elapsed+=16, true);
+Check(airborne.Aim == null && airborne.Replans == 1, "enemy rechecked immediately after loading");
 var journey = new RouteSession(terrain, zero, X*30,1,TravelMode.Ground, free, 0);
 long clock=0;
 Plan(journey, zero, free, ref clock);
+Check(!journey.CanCoast(zero,free,clock+5), "no coasting on foot");
 Check(journey.Aim != null && journey.Path.All(p=>p.Z==0), "fast direct path");
 clock += 800;
 journey.Tick(zero,danger,clock);

@@ -16,7 +16,8 @@ internal sealed class RouteSession
     private long plannedAt, lastProgress, lastCheck;
     private float closest = float.PositiveInfinity;
     private Vector3 origin;
-    private int index, failures, stagnant;
+    private int index, failures, stagnant, checkedIndex = -1;
+    private Vector3 checkedFrom;
     private float bestDistance = float.PositiveInfinity;
     private readonly bool preview;
     internal Vector3 Goal { get; }
@@ -51,6 +52,7 @@ internal sealed class RouteSession
         Aim = null;
         Path = [];
         index = 0;
+        checkedIndex = -1;
         planner = new(from, Goal, Mode, tolerance, terrain,
             stalls.Count == 0 ? risk : new WithStalls(risk, stalls));
         Status = reason;
@@ -83,7 +85,27 @@ internal sealed class RouteSession
         Status = reason + "，尝试绕行";
     }
 
-    internal void Tick(Vector3 here, IRisk risk, long now)
+    internal bool Driving(ulong id, ulong ticket, bool external, bool armed) =>
+        id != 0 && id == ticket && external && State == Phase.Active && Aim.HasValue && armed;
+
+    // During a brief loading pulse only coast along a previously checked
+    // straight segment. Do not enter a new segment, turn or pass the goal.
+    internal bool CanCoast(Vector3 here, IRisk risk, long now)
+    {
+        if (Mode != TravelMode.Flight || State != Phase.Active || Aim is not { } next ||
+            checkedIndex != index || now - lastCheck > 220 || !float.IsFinite(here.LengthSquared()) ||
+            Vector3.Distance(here, Goal) <= tolerance || Vector3.DistanceSquared(here, next) <= .85f * .85f)
+            return false;
+        var segment = next - checkedFrom;
+        if (segment.LengthSquared() < .01f) return false;
+        float t = Vector3.Dot(here - checkedFrom, segment) / segment.LengthSquared();
+        if (t < 0 || t >= 1 || Vector3.DistanceSquared(here, checkedFrom + segment * t) > .25f * .25f)
+            return false;
+        return ReferenceEquals(risk, plannedRisk) ||
+            Exposure(here, risk, 24f) <= Exposure(here, plannedRisk, 24f) + .001f;
+    }
+
+    internal void Tick(Vector3 here, IRisk risk, long now, bool revalidate = false)
     {
         if (State != Phase.Active) return;
         Aim = null;
@@ -142,12 +164,14 @@ internal sealed class RouteSession
         }
 
         var next = Path[index];
-        if (fresh || now - lastCheck >= 160)
+        if (fresh || revalidate || checkedIndex != index || now - lastCheck >= 160)
         {
             lastCheck = now;
             if (!terrain.Clear(here, next, Mode)) { Retry(here, risk, now, "前路受阻"); return; }
-            if (!ReferenceEquals(risk, plannedRisk) && now - plannedAt >= 650 &&
-                Exposure(here, risk, 24f) > Exposure(here, plannedRisk, 24f) + 1f)
+            checkedFrom = here;
+            checkedIndex = index;
+            if (!ReferenceEquals(risk, plannedRisk) && (revalidate || now - plannedAt >= 650) &&
+                Exposure(here, risk, 24f) > Exposure(here, plannedRisk, 24f) + (revalidate ? .001f : 1f))
             {
                 Refresh(here, risk, now);
                 Status = "沿途敌情改变，重新选路";

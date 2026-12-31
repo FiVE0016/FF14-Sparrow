@@ -60,6 +60,7 @@ internal sealed unsafe class Drive : IDisposable
 
     internal string Status { get; private set; } = "待命";
     internal bool Available => !disposed && walk != null;
+    internal bool Driving => !disposed && armed && Environment.TickCount64 < expires;
     internal bool Manual
     {
         get
@@ -297,6 +298,13 @@ internal sealed unsafe class Drive : IDisposable
         Stop();
         Status = reason;
         return false;
+    }
+
+    // Never renew a steering command while the scene is streaming.
+    internal void LimitFlight(long deadline)
+    {
+        if (mode != TravelMode.Flight || !armed) Stop();
+        else expires = Math.Min(expires, deadline);
     }
 
     internal void Stop()

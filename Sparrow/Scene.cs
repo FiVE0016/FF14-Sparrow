@@ -7,17 +7,20 @@ namespace Sparrow;
 // Only invoked by the framework thread. Never keep a collision pointer between calls.
 internal sealed unsafe class Scene : IProbe
 {
-    private static BGCollisionModule* Read()
+    private static BGCollisionModule* Read(out SceneState state)
     {
+        state = SceneState.Missing;
         if (BGCollisionModule.MemberFunctionPointers.RaycastMaterialFilter == null) return null;
         var game = Framework.Instance();
         if (game == null) return null;
         var bg = game->BGCollisionModule;
-        return bg == null || bg->ShuttingDown || bg->SceneManager == null || bg->LoadInProgressCounter != 0
-            ? null : bg;
+        if (bg == null || bg->ShuttingDown || bg->SceneManager == null) return null;
+        state = bg->LoadInProgressCounter == 0 ? SceneState.Ready : SceneState.Streaming;
+        return state == SceneState.Ready ? bg : null;
     }
 
-    internal bool Ready => Read() != null;
+    internal SceneState State { get { Read(out var state); return state; } }
+    internal bool Ready => State == SceneState.Ready;
     internal static string PendingReason()
     {
         if (BGCollisionModule.MemberFunctionPointers.RaycastMaterialFilter == null) return "碰撞接口未就绪";
@@ -31,7 +34,7 @@ internal sealed unsafe class Scene : IProbe
     public bool Cast(Vector3 origin, Vector3 direction, float distance, out Vector3? hit)
     {
         hit = null;
-        var bg = Read();
+        var bg = Read(out _);
         if (bg == null || !float.IsFinite(direction.LengthSquared())) return false;
         var filter = new RaycastMaterialFilter { Mask = 0x2000, Value = 0x2000 };
         RaycastHit result = default;
