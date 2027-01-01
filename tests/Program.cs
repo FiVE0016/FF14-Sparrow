@@ -8,10 +8,19 @@ void Check(bool ok, string name)
     ++passed;
     Console.WriteLine($"PASS {name}");
 }
+if(args is [] or ["--routing"])
+{
+    LandingChecks.Run(Check);
+    AirspaceChecks.Run(Check);
+    SpatialChecks.Run(Check);
+    RouteChangeChecks.Run(Check);
+    if(args.Length!=0) return;
+}
 if(args is ["--drop"]) { DropChecks.Run(Check);return; }
 if(args is ["--entry",..]) { EntryChecks.Run(Check,args[1..]); return; }
 if(args is ["--coast"]) { CoastChecks.Run(Check); return; }
 if(args is ["--water"]) { WaterChecks.Run(Check); return; }
+if(args is ["--planner"]) { PlannerTests.Run(Check); return; }
 ShoreChecks.Run(Check);
 if (args is ["--shore"]) return;
 JumpChecks.Run(Check);

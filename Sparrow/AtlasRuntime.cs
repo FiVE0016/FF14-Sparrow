@@ -140,7 +140,8 @@ public sealed partial class Plugin
     private void PlanArea(long now)
     {
         if(route==null || boundGround || shortPvp || surface || zone!=atlasZone || atlas==null ||
-            route.Mode!=TravelMode.Ground || trip?.Stage==Segment.Enter) return;
+            trip?.Stage==Segment.Enter) return;
+        if(route.Mode!=TravelMode.Ground) { route.OfferAir(atlas,position,risk,now); return; }
         route.Offer(atlas,position,risk,now);
         if(route.TakeNotice() is { } note)
         {

@@ -153,39 +153,48 @@ Run("134 > 135 " + dest,() =>
           Vector3.Distance(me.Position,dest) <= 2.85f,"finished under same ticket");
 });
 
-Run("128 > 135 > 134 two verified exits",() =>
+foreach (var via in new ushort[] { 129,135 })
+Run($"128 > {via} > 134 two verified exits",() =>
 {
     Reset();
     client.TerritoryType = 128;
-    // Stand next to the desired 128 exit rather than the other route via 129.
+    // Start at the 135 exit. The complete walk via 129 is shorter even
+    // from here. A journey that has already visited 129 must avoid a loop.
     var gate = exit(135);
     Check(gate is { Item1:1, Item2:135, Item3:2210360 },"128 exit");
     me.Position = gate.Item4;
-    Scene.Floor = me.Position.Y;
+    void GradeTo(Vector3 target)
+    {
+        Scene.Floor = me.Position.Y;
+        Scene.OriginZ = me.Position.Z;
+        Scene.Slope = (target.Y - me.Position.Y)/(target.Z - me.Position.Z);
+    }
+    GradeTo(via == 129 ? new(-10.68927f,42.99934f,-25.813f) : gate.Item5);
     var goal = gateStart + x*5;
     var id = travel(134,goal,1,true);
-    Advance(() => sp.AtGate || !busy());
-    Check(state(id) == 1 && sp.AtGate && exit(134).Item2 == 135,"first exit");
+    Check(id != 0 && exit(134).Item2 == 135,"nearest exit still leads to 135");
+    if (via == 135) sp.PreviouslyVisited(129);
+    Advance(() => sp.AtGate || !busy(),3000);
+    Check(state(id) == 1 && sp.AtGate && sp.ActiveExit is { } first &&
+        first.To == via && first.Id == (via == 129 ? 2210364 : 2210360),"first exit chosen for the full trip");
     Load();
-    client.TerritoryType = 135;
+    client.TerritoryType = via;
     flags[ConditionFlag.BetweenAreas] = false;
     objects.LocalPlayer = me;
-    me.Position = new(-41.87275f,71.95358f,116.2238f);
-    Scene.Floor = me.Position.Y;
-    Scene.OriginZ = me.Position.Z;
-    Scene.Slope = (landing.Y - me.Position.Y)/(landing.Z - me.Position.Z);
+    me.Position = via == 129 ? new(.005767126f,20.0008f,27.91055f) : new(-41.87275f,71.95358f,116.2238f);
+    GradeTo(via == 129 ? new(51.08121f,20,-.1533324f) : landing);
     Advance(() => driving(id));
-    Check(exit(134).Item3 == 2453662,"return exit");
+    Check(exit(134).Item3 == (via == 129 ? 3876614 : 2453662),"return exit");
     Advance(() => sp.AtGate || !busy(),3000);
-    Check(state(id) == 1 && sp.AtGate,"second exit");
+    Check(state(id) == 1 && sp.AtGate && sp.ActiveExit?.To == 134,"second exit");
     Load();
     client.TerritoryType = 134;
     flags[ConditionFlag.BetweenAreas] = false;
     objects.LocalPlayer = me;
-    me.Position = gateStart + x*30;
-    Scene.Floor = gateStart.Y;
-    Scene.Slope = 0;
-    Advance(() => !busy());
+    me.Position = via == 129 ? new(-26.88685f,38.20986f,146.8576f) : gateStart + x*30;
+    if (via == 129) GradeTo(goal);
+    else { Scene.Floor = gateStart.Y; Scene.Slope = 0; }
+    Advance(() => !busy(),3000);
     Check(state(id) == 2 && !sp.Active && Vector3.Distance(me.Position,goal) <= 1,"same lease after both crossings");
 });
 Run("compare detour, leap once, wait for real landing and resume same ticket",() =>

@@ -75,7 +75,7 @@ internal sealed class WaterSurface(Terrain collision, float? swimY=null,AtlasMes
         TryStep(from,to,mode,out var actual) && Bank(actual)==Bank(to) && Vector3.DistanceSquared(actual,to)<.58f*.58f;
 }
 
-internal sealed class Terrain(IProbe scene) : ITerrain
+internal sealed partial class Terrain(IProbe scene) : ITerrain
 {
 #if JOURNAL
     internal string LastFooting {get;private set;}="未检测";

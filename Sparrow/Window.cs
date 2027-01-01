@@ -1,14 +1,13 @@
 using System.Buffers;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using LocalToolkit.Styling;
 
 namespace Sparrow;
 
 public sealed partial class Plugin
 {
-    private static readonly Vector4 Amber = new(1f,.69f,.31f,1f);
-    private static readonly Vector4 Muted = new(.69f,.72f,.76f,1f);
-    private bool mapOnly, restoreWindow, manualView, guideMode;
+    private bool mapOnly, restoreWindow, manualView;
     private Vector2 normalPos, normalSize, viewCenter, lastMapOrigin, lastMapSize;
     private float viewScale;
 
@@ -23,10 +22,13 @@ public sealed partial class Plugin
 
     private void Draw()
     {
+        if (disposed) return;
         drive.CaptureTyping(ImGui.GetIO().WantTextInput);
         if (guide?.TryAutoOpen() == true) OpenGuide();
-        if (!open) return;
+        radiusActive = marginActive = false;
+        if (!open) { FinishDistanceEdits(); return; }
         var viewport = ImGui.GetMainViewport();
+        float em = ImGui.GetFontSize();
         if (mapOnly)
         {
             ImGui.SetNextWindowViewport(viewport.ID);
@@ -35,217 +37,189 @@ public sealed partial class Plugin
         }
         else
         {
-            ImGui.SetNextWindowSizeConstraints(new(320, 290), new(float.MaxValue));
+            var min=Vector2.Min(viewport.WorkSize,new Vector2(22*em,18*em));
+            ImGui.SetNextWindowSizeConstraints(min, new(float.MaxValue));
             if (restoreWindow && normalSize.X > 0)
             {
                 ImGui.SetNextWindowPos(normalPos);
                 ImGui.SetNextWindowSize(normalSize);
             }
-            else ImGui.SetNextWindowSize(new Vector2(780, 610), ImGuiCond.FirstUseEver);
-            restoreWindow = false;
+            else ImGui.SetNextWindowSize(Vector2.Min(new(65*em,42*em),viewport.WorkSize*.92f), ImGuiCond.FirstUseEver);
+            restoreWindow=false;
         }
-        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(.055f,.059f,.069f,.985f));
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.16f,.17f,.195f,1));
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(.47f,.29f,.12f,1));
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(.59f,.35f,.12f,1));
-        ImGui.PushStyleColor(ImGuiCol.CheckMark, Amber);
-        ImGui.PushStyleColor(ImGuiCol.SliderGrab, Amber);
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(9,6));
+        using var appearance=new UiPaint.Scope(settings.UiColors,0,colors);
+        foreach(var (slot,tint) in Palette) ImGui.PushStyleColor(slot,UiPaint.Tint(slot,tint));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding,0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding,Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding,em*.28f);
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding,em*.21f);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding,new Vector2(.54f,.32f)*em);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing,new Vector2(.5f,.39f)*em);
         try
         {
-            var flags = mapOnly ? ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove |
-                ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoCollapse : ImGuiWindowFlags.None;
-            if (ImGui.Begin(mapOnly ? "SPARROW###SparrowMap" : "SPARROW###Sparrow", ref open, flags))
+            var flags=ImGuiWindowFlags.NoCollapse|ImGuiWindowFlags.NoTitleBar|ImGuiWindowFlags.NoScrollbar|
+                ImGuiWindowFlags.NoScrollWithMouse;
+            if(mapOnly) flags|=ImGuiWindowFlags.NoResize|ImGuiWindowFlags.NoMove|ImGuiWindowFlags.NoSavedSettings;
+            bool visible=ImGui.Begin(mapOnly?"SPARROW###SparrowMap":"SPARROW###Sparrow",ref open,flags);
+            try
             {
-                if (!mapOnly)
+                if(visible)
                 {
-                    normalPos = ImGui.GetWindowPos();
-                    normalSize = ImGui.GetWindowSize();
+                    if(!mapOnly)
+                    {
+                        normalPos=ImGui.GetWindowPos();
+                        normalSize=ImGui.GetWindowSize();
+                    }
+                    Shell(em);
                 }
-                if (guideMode && guide != null)
-                {
-                    if (guide.Draw()) guideMode = false;
-                }
-                else if(replayMode) ReplayPanel();
-                else Content();
             }
-            if(!open) { playAt=0; guideMode=replayMode=false; if(mapOnly) ToggleMap(); }
+            finally { ImGui.End(); }
+            if(!open)
+            {
+                panel=Panel.Navigation;
+                manualTab=0;
+                playAt=0;
+                if(mapOnly) ToggleMap();
+            }
         }
-        finally
-        {
-            ImGui.End();
-            ImGui.PopStyleVar();
-            ImGui.PopStyleColor(6);
-        }
+        finally { ImGui.PopStyleVar(6); ImGui.PopStyleColor(Palette.Length); }
+        FinishDistanceEdits();
     }
 
-    private void Content()
+    private void Navigation(float em)
     {
-        var width = ImGui.GetContentRegionAvail().X;
-        var gap = ImGui.GetStyle().ItemSpacing;
-        var em = ImGui.GetFontSize();
-        var roomy = width >= em * 54;
-        if (roomy)
-        {
-            var draw = ImGui.GetWindowDrawList();
-            var b = ImGui.GetCursorScreenPos() + new Vector2(0, 5);
-            draw.AddTriangleFilled(b + new Vector2(0, 1), b + new Vector2(25, 5), b + new Vector2(13, 10), 0xff56baff);
-            draw.AddTriangleFilled(b + new Vector2(7, 10), b + new Vector2(21, 10), b + new Vector2(15, 16), 0xff4987d9);
-            ImGui.Dummy(new Vector2(28,18)); ImGui.SameLine();
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextColored(Amber, "SPARROW"); ImGui.SameLine();
-            ImGui.TextColored(Muted, personal != null && !ActiveLeg ? "等待恢复" :
-                Busy ? external ? "外部任务导航" : preview ? "计算预览" : "自主导航" : "路线与跨区导航");
-            ImGui.SameLine();
-        }
-        var narrow = width < em * 24;
-        // Keep the guide on the existing toolbar. Shorten map controls first.
-        var available = ImGui.GetContentRegionAvail().X;
-        var padding = ImGui.GetStyle().FramePadding;
-        var compact = narrow || available < ImGui.CalcTextSize("新手教程最大化路线图适应路线设置故障回放").X +
-            padding.X * 10 + gap.X * 4;
-        var buttonsWidth = ImGui.CalcTextSize("新手教程大图全览设置回放").X;
-        var pad = Math.Clamp((available - buttonsWidth - gap.X * 4) / 10, 1, padding.X);
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(pad, padding.Y));
-        try
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, Amber);
-            try { if (ImGui.Button("新手教程")) OpenGuide(); }
-            finally { ImGui.PopStyleColor(); }
-            ImGui.SameLine();
-            if (ImGui.Button(mapOnly ? "还原" : compact ? "大图" : "最大化路线图")) ToggleMap();
-            ImGui.SameLine();
-            if (ImGui.Button(compact ? "全览" : "适应路线")) ResetMapView();
-            if (available >= buttonsWidth + 10 * pad + gap.X * 4 - 1) ImGui.SameLine();
-            if (ImGui.Button("设置")) ImGui.OpenPopup("##SparrowOptions");
-            ImGui.SameLine();
-            if (ImGui.Button(compact ? "回放" : "故障回放")) OpenReplay();
-        }
-        finally { ImGui.PopStyleVar(); }
-        bool ownFlag = personal is { FromFlag:true };
-        if (Busy && (mapOnly || !ownFlag))
-        {
-            if (ImGui.Button(preview ? "停止预览###SparrowStop" :
-                external ? "停止当前路段###SparrowStop" : "停止导航###SparrowStop")) RequestStop(true);
-            ImGui.SameLine();
-            ImGui.TextWrapped(external ? "外部行程可由发起插件续行" : "/sparrow stop");
-        }
-        if (ImGui.BeginPopup("##SparrowOptions"))
-        {
-            try { OptionsPopup(); }
-            finally { ImGui.EndPopup(); }
-        }
-        if (pathfinderHold != null) ImGui.TextColored(Amber, pathfinderHold + "，仅可预览");
-        ImGui.TextWrapped(message);
-        if (drive is { Available: false }) ImGui.TextColored(Amber, drive.Status + "，仅提供预览");
-        // Capture the mesh, route and metrics together, and only when visible.
-        var atlas = AtlasDisplay();
-        var plan = route is { State: Phase.Active } or { ReadyPreview: true } ? route : null;
-        var here = route?.State == Phase.Active || trail.Count == 0 ? position : trail.Here;
-        var distance = route == null ? default :
-            RouteDistance.Measure(plan == null ? here : position, route.Goal,
-                plan == null ? null : atlas.FullPath, atlas.Next);
-        var cache = string.IsNullOrWhiteSpace(atlas.Status) ? "无数据" : atlas.Status;
-        var speed = float.IsFinite(atlas.Speed) && atlas.Speed > 0 ? $"{atlas.Speed:F1} 米/秒" : "—";
+        var width=ImGui.GetContentRegionAvail().X;
+        var gap=ImGui.GetStyle().ItemSpacing;
+        bool narrow=width<31*em;
+        var atlas=AtlasDisplay();
+        var plan=route is { State:Phase.Active } or { ReadyPreview:true }?route:null;
+        var here=route?.State==Phase.Active || trail.Count==0 ? position : trail.Here;
+        var distance=route==null?default:RouteDistance.Measure(plan==null?here:position,route.Goal,
+            plan==null?null:atlas.FullPath,atlas.Next);
+        var cache=string.IsNullOrWhiteSpace(atlas.Status)?"无数据":atlas.Status;
+        if (!cache.StartsWith("网格缓存",StringComparison.Ordinal)) cache="网格缓存 · "+cache;
+        if (route!=null && !narrow) cache+="   ·   "+(Busy?risk.Summary:"上次威胁快照");
         ImGui.PushTextWrapPos(0);
         try
         {
-            if (!cache.StartsWith("网格缓存", StringComparison.Ordinal)) cache = "网格缓存 · " + cache;
-            if (route != null && !narrow) cache += "   ·   " + (Busy ? risk.Summary : "上次威胁快照");
-            ImGui.TextColored(Muted, cache);
-            if (route != null)
+            if(pathfinderHold!=null) ImGui.TextColored(Amber,pathfinderHold+"，仅可预览");
+            if(!drive.Available) ImGui.TextColored(Amber,drive.Status+"，仅提供预览");
+            ImGui.TextUnformatted(message);
+            ImGui.TextColored(Muted,cache);
+            if(route!=null)
             {
-                var metric = distance.Planned ? "本区余程" : "终点直距";
-                var remaining = $"{metric} {distance.Meters:F1} 米   ·   速度 {speed}";
-                // Rejoining a later waypoint already counts as one Refresh.
-                var timing = $"预计 {distance.Estimate(preview ? 0 : atlas.Speed)}   ·   重规划 {route.Replans} 次";
-                if (atlas.Repairs > 0 && !narrow) timing += $"（接回原路 {atlas.Repairs} 次）";
-                ImGui.TextUnformatted(remaining);
-                if (ImGui.CalcTextSize(remaining).X + ImGui.CalcTextSize(timing).X + 2 * gap.X <= width)
-                    ImGui.SameLine(0, 2 * gap.X);
+                var speed=float.IsFinite(atlas.Speed) && atlas.Speed>0?$"{atlas.Speed:F1} 米/秒":"—";
+                var metric=distance.Planned?"本区余程":"终点直距";
+                var remaining=$"{metric} {distance.Meters:F1} 米   ·   速度 {speed}";
+                var timing=$"预计 {distance.Estimate(preview?0:atlas.Speed)}   ·   重规划 {route.Replans} 次";
+                if(atlas.Repairs>0 && !narrow) timing+=$"（接回原路 {atlas.Repairs} 次）";
+                ImGui.TextColored(Amber,remaining);
+                if(ImGui.CalcTextSize(remaining).X+ImGui.CalcTextSize(timing).X+2*gap.X<=width)
+                    ImGui.SameLine(0,2*gap.X);
                 ImGui.TextUnformatted(timing);
             }
         }
         finally { ImGui.PopTextWrapPos(); }
-        if (!mapOnly && (!Busy || ownFlag))
+        if(!mapOnly)
         {
-            var across = width > Math.Max(590, em * 38);
-            var cols = across ? 6 : 3;
-            var button = new Vector2(Math.Min(144, (width - (cols - 1) * gap.X) / cols), ImGui.GetFrameHeight());
-            void Action(string text, string command, int order)
-            {
-                if (order % cols != 0) ImGui.SameLine();
-                bool toggle = command == "flag";
-                if (toggle) text = ownFlag ? "停止前往###SparrowFlag" : "前往旗标###SparrowFlag";
-                ImGui.BeginDisabled(ownFlag ? !toggle : pathfinderHold != null && !command.StartsWith("preview ", StringComparison.Ordinal));
-                try
-                {
-                    if (ImGui.Button(text, button))
-                    {
-                        if (ownFlag) RequestStop(true);
-                        else pending = new(command,true);
-                    }
-                }
-                finally { ImGui.EndDisabled(); }
-            }
-            Action("预览目标", "preview target", 0); Action("前往目标", "target", 1); Action("飞往目标", "fly target", 2);
-            Action("预览旗标", "preview flag", 3); Action("前往旗标", "flag", 4); Action("飞往旗标", "fly flag", 5);
+            if(!Busy || personal is {FromFlag:true}) Actions(width,em);
+            else if(external) ImGui.TextWrapped("停止当前路段后，发起插件仍可续行。要结束整个行程，请在发起插件中停止。");
         }
-        Map(here, plan, atlas, distance.Planned);
+        Map(here,plan,atlas,distance.Planned);
     }
 
-    private void OptionsPopup()
+    private void Actions(float width,float em)
     {
-        var room = ImGui.GetMainViewport().WorkSize;
-        var em = ImGui.GetFontSize();
-        var size = new Vector2(Math.Clamp(room.X - 48, 1, Math.Max(460, 29 * em)),
-            Math.Clamp(room.Y - ImGui.GetFrameHeight() - 72, 1, 29 * em));
-        ImGui.Dummy(new Vector2(size.X, 1));
-        if (!ImGui.BeginTabBar("##SparrowOptionsTabs")) return;
-        try
+        var ownFlag=personal is {FromFlag:true};
+        var gap=ImGui.GetStyle().ItemSpacing.X;
+        var cols=width>=37*em?6:3;
+        var size=new Vector2(Math.Max(1,MathF.Floor((width-(cols-1)*gap)/cols)),Math.Max(ImGui.GetFrameHeight(),1.96f*em));
+        void Action(string text,string command,int order)
         {
-            Page("导航设置", false);
-            Page("插件推荐", true);
-        }
-        finally { ImGui.EndTabBar(); }
-
-        void Page(string label, bool recommendations)
-        {
-            if (!ImGui.BeginTabItem(label)) return;
+            if(order%cols!=0) ImGui.SameLine();
+            bool toggle=command=="flag";
+            if(toggle) text=ownFlag?"停止前往###SparrowFlag":"前往旗标###SparrowFlag";
+            bool primary=order%3==1;
+            ImGui.BeginDisabled(ownFlag?!toggle:pathfinderHold!=null&&!command.StartsWith("preview ",StringComparison.Ordinal));
+            if(primary) ImGui.PushStyleColor(ImGuiCol.Button,UiPaint.Color(UiPart.Selected,new(.36f,.225f,.103f,1)));
             try
             {
-                var visible = ImGui.BeginChild("##optionsContent", size, false);
-                try
-                {
-                    if (!visible) return;
-                    if (recommendations) CompanionPlugins.Draw();
-                    else Options();
-                }
-                finally { ImGui.EndChild(); }
+                if(!ImGui.Button(text,size)) return;
+                if(ownFlag) RequestStop(true);
+                else pending=new(command,true);
             }
-            finally { ImGui.EndTabItem(); }
+            finally
+            {
+                if(primary) ImGui.PopStyleColor();
+                ImGui.EndDisabled();
+            }
+        }
+        Action("预览目标","preview target",0); Action("前往目标","target",1); Action("飞往目标","fly target",2);
+        Action("预览旗标","preview flag",3); Action("前往旗标","flag",4); Action("飞往旗标","fly flag",5);
+    }
+
+    // Do not expose intermediate typed values to the live threat map or restart
+    // a route search on every drag frame. Each field has its own edit lifetime.
+    private float? radiusDraft, marginDraft;
+    private bool radiusActive, marginActive;
+
+    private static bool DistanceSlider(string label, float value, ref float? draft, float min, float max)
+    {
+        var preview = draft ?? value;
+        if (ImGui.SliderFloat(label, ref preview, min, max, "%.1f 米", ImGuiSliderFlags.AlwaysClamp))
+            draft = float.IsFinite(preview) ? Math.Clamp(preview, min, max) : null;
+        if (draft == null) return false;
+        if (ImGui.IsKeyPressed(ImGuiKey.Escape, false)) draft = null;
+        return ImGui.IsItemActive() && !ImGui.IsKeyPressed(ImGuiKey.Enter, false) &&
+            !ImGui.IsKeyPressed(ImGuiKey.KeypadEnter, false);
+    }
+
+    // Changing tabs or closing the window can skip a slider's deactivation frame.
+    private void FinishDistanceEdits()
+    {
+        static bool Commit(bool active, ref float? draft, ref float value)
+        {
+            if (active || draft is not { } next) return false;
+            draft = null;
+            if (value == next) return false;
+            value = next;
+            return true;
+        }
+
+        if (Commit(radiusActive, ref radiusDraft, ref settings.Radius) |
+            Commit(marginActive, ref marginDraft, ref settings.Margin))
+        {
+            refresh = true;
+            savedAt = Environment.TickCount64 + 350;
         }
     }
 
     private void Options()
     {
-        ImGui.TextColored(Amber, "避怪策略");
-        ImGui.Separator();
-        bool changed = ImGui.Checkbox("自动避开怪物仇恨范围", ref settings.Avoid);
+        var em = ImGui.GetFontSize();
+        Section("避怪策略");
+        bool changed = Switch("自动避开怪物仇恨范围", ref settings.Avoid);
         if (settings.Avoid)
         {
-            ImGui.SetNextItemWidth(-135);
-            changed |= ImGui.SliderFloat("估算半径", ref settings.Radius, 3, 40, "%.1f 米");
-            ImGui.SetNextItemWidth(-135);
-            changed |= ImGui.SliderFloat("额外安全距离", ref settings.Margin, 0, 15, "%.1f 米");
-            changed |= ImGui.Checkbox("参考远处可能出现的怪物", ref settings.UseSites);
+            ImGui.SetNextItemWidth(Math.Max(4*em,ImGui.GetContentRegionAvail().X-7*em));
+            radiusActive = DistanceSlider("估算半径", settings.Radius, ref radiusDraft, 3, 40);
+            ImGui.SetNextItemWidth(Math.Max(4*em,ImGui.GetContentRegionAvail().X-7*em));
+            marginActive = DistanceSlider("额外安全距离", settings.Margin, ref marginDraft, 0, 15);
+            changed |= Switch("参考远处可能出现的怪物", ref settings.UseSites);
         }
         ImGui.TextWrapped("优先绕开敌人。终点在危险区或没有安全通道时，尽量缩短暴露路程。主动前往的目标自身不计入避怪。");
+        int preference = Enum.IsDefined(settings.Preference) ? (int)settings.Preference : 0;
+        ImGui.SetNextItemWidth(Math.Max(4*em,ImGui.GetContentRegionAvail().X-7*em));
+        if (ImGui.Combo("路线偏好", ref preference, new[] { "优先省时", "优先省钱", "优先安全" }, 3))
+        {
+            settings.Preference = (RoutePreference)preference;
+            changed = true;
+        }
+        ImGui.TextWrapped("SPARROW 自主跨区只走免费出口。费用相同时按全程耗时选路。优先安全会在开启避怪后进一步比较沿途威胁。");
         ImGui.Spacing();
-        ImGui.TextColored(Amber, "联动与操作");
-        ImGui.Separator();
-        bool ipcChanged = ImGui.Checkbox("允许 WAYFINDER 等插件请求导航", ref settings.AllowIpc);
-        if(ImGui.Checkbox("在本机记录寻路与故障回放",ref settings.RecordRoutes))
+        Section("联动与操作");
+        bool ipcChanged = Switch("允许 WAYFINDER 等插件请求导航", ref settings.AllowIpc);
+        if(Switch("在本机记录寻路与故障回放",ref settings.RecordRoutes))
             savedAt=Environment.TickCount64+350;
         ImGui.TextWrapped("仅记录导航期间的坐标、路线及移动事件。最多保留 16 段，关闭后停止采集，已有文件仍可回看。输入 /sparrow replay 打开。");
         if (changed || ipcChanged)
@@ -255,9 +229,13 @@ public sealed partial class Plugin
             refresh |= changed;
             savedAt = Environment.TickCount64 + 350;
         }
-        ImGui.TextWrapped("同区沿用当前移动方式，飞往需先骑乘，水下需先潜水。跨区只走免费地图出口。手动移动后自动续行。再次点击旗标按钮或使用 /sparrow stop 可停止自主导航并清除待恢复目标。外部行程请在发起插件中停止。");
-        ImGui.TextWrapped("路线图仅显示本区行程。地面和障碍采样只反映附近楼层的大致通行情况。预计时间按剩余路线和当前速度估算，全程未确认时仅显示终点直距。");
-        ImGui.TextColored(Muted, $"/sparrow map   ·   /sparrow stop   ·   v{typeof(Plugin).Assembly.GetName().Version}");
+        Section("外观");
+        colors.Draw(settings.UiColors,0,value=>{ settings.UiColors=value; savedAt=Environment.TickCount64+350; });
+        ImGui.TextWrapped("调整各处的配色与透明度。预览满意后点击「保存配色」。");
+
+        ImGui.PushTextWrapPos(0);
+        try { ImGui.TextColored(Muted,$"/sparrow map   ·   /sparrow stop   ·   {BuildLabel}"); }
+        finally { ImGui.PopTextWrapPos(); }
     }
 
     private void Map(Vector3 here, RouteSession? plan, in AtlasView atlas, bool full)

@@ -7,7 +7,7 @@ public sealed partial class Plugin
 {
     // An accepted local command owns its destination, not a particular route
     // or IPC ticket. Never retain native pointers, persist character details
-    // or reread a changed target/flag. Preview and IPC never enter this path.
+    // or substitute a different target/flag. Preview and IPC never enter this path.
     private sealed class PersonalRoute(ulong owner, uint world, uint destination, uint instance, Vector3 point,
         float radius, TravelMode mode, bool travel, bool flag, ulong ignore)
     {
@@ -15,7 +15,7 @@ public sealed partial class Plugin
         internal readonly uint World = world, Destination = destination, Instance = instance;
         internal Vector3 Point = point;
         internal readonly float Radius = radius;
-        internal readonly TravelMode Mode = mode;
+        internal TravelMode Mode = mode;
         internal readonly bool Travel = travel;
         // Flag becomes false after height projection. The button still
         // represents this flag until the whole trip has ended.
@@ -173,7 +173,7 @@ public sealed partial class Plugin
         if (goal.Flag && client.TerritoryType == goal.Destination)
         {
             var near = goal.Point with { Y = me.Position.Y };
-            if (!(goal.Mode == TravelMode.Flight ? terrain.FlightGoal(near,out var projected) :
+            if (!(goal.Mode == TravelMode.Flight ? FlightDestination(near,out var projected) :
                 PinFloor(near,out projected,out goal.Projection)))
             {
                 goal.Defer(now,"等待核实旗标高度",true);

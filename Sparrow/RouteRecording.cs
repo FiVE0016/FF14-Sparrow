@@ -16,7 +16,8 @@ public sealed partial class Plugin
     private long axesDue;
     partial void FlushDriveMotion(bool recording);
 #endif
-    private bool replayMode,archiveUnavailable;
+    private bool replayMode => panel == Panel.Review;
+    private bool archiveUnavailable;
     private string? recorderWarning;
     private Task<ReplayTape[]>? reading;
     private long playAt;
@@ -38,7 +39,7 @@ public sealed partial class Plugin
 
     private void OpenReplay()
     {
-        replayMode=true;
+        panel=Panel.Review;
         playAt=0;
         try
         {

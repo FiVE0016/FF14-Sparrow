@@ -10,6 +10,8 @@
     <Compile Include="../Sparrow/RouteView.cs" />
     <Compile Include="../Sparrow/JumpEvidence.cs;../Sparrow/PluginActionScope.cs" />
     <Compile Include="../Sparrow/AtlasGuidance.cs" />
+    <Compile Include="../Sparrow/AtlasLanding.cs;../Sparrow/RouteChange.cs;../Sparrow/AirTransfer.cs" />
+    <Compile Include="../Sparrow/AtlasAir.cs;../Sparrow/SpatialExperience.cs" />
     <Compile Include="../Sparrow/AtlasMesh.cs;../Sparrow/AtlasView.cs;../Sparrow/AtlasTriangle.cs;../Sparrow/AtlasRaster.cs;../Sparrow/AtlasPath.cs;../Sparrow/AtlasCache.cs" />
     <Compile Include="../Sparrow/Obstacles.cs" />
     <Compile Include="../Sparrow/JumpGeometry.cs;../Sparrow/JumpRoute.cs" />

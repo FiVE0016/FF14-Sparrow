@@ -6,6 +6,7 @@ internal static class StreetTests
 {
     public static void Run(Action<bool,string> check)
     {
+        GateChecks(check);
         var start = Vector3.Zero;
         int failures = 0;
         foreach (var (description,scene,goal,tolerance,expected) in new (string,Road,Vector3,float,bool)[] {
@@ -123,6 +124,87 @@ internal static class StreetTests
         check(memory.Count == 16,"bounded in-memory obstacle observations");
         memory.Clear();
         check(!memory.Bound && memory.Empty,"clear releases scope and all route costs");
+    }
+
+    private static void GateChecks(Action<bool,string> check)
+    {
+        var x = Vector3.UnitX;
+        var z = Vector3.UnitZ;
+        var here = Vector3.Zero;
+        HashSet<uint> visited = [1];
+        Gate G(uint from,uint to,uint id,Vector3 approach) =>
+            new(from,to,id,id*10+to,id*10+from,approach,approach+x);
+        var near = G(1,3,10,x*4);
+        var far = G(1,3,20,x*40);
+        var via = G(1,2,30,x*10);
+        var map = new Passages();
+        map.Add(1,[near,far,via,G(1,3,40,x)]);
+        map.Add(2,[G(2,1,30,x*100),G(2,3,50,x*101)]);
+        map.Add(3,[G(3,1,10,x*200),G(3,1,20,here),G(3,2,50,x*100)]);
+        Passages.Option[] Options(Vector3 goal,Passages.Attempts attempts,long now = 0) =>
+            map.Rank(1,here,3,goal,false,now,visited,attempts,null);
+        var initial = Options(here,new());
+        check(initial.Length == 3 && initial[0].Gate == far && Options(200*x,new())[0].Gate == near,
+            "ignore unpaired gate and compare onward walk from each actual arrival");
+        check(Options(100*x,new())[0].Gate == via && map.Hops(1,3,0) == 1,
+            "extra crossing wins only when walking saved pays for loading, hop IPC unchanged");
+        visited.Add(2);
+        check(Options(100*x,new()).All(o => o.Gate.To == 3) &&
+            map.Rank(1,here,1,x,false,0,visited,new(),null).Length == 0,
+            "never turn back into a visited territory or leave to reach same-zone destination");
+        visited.Remove(2);
+        var flat = new Terrain(new Road());
+        var attempts = new Passages.Attempts();
+        check(map.Recover(attempts,near,here,false,10,flat,null) == Passages.Recovery.Side,
+            "first approach failure tries a verified side position");
+        var side = Options(200*x,attempts,11)[0].Gate;
+        check(side.Id == near.Id && side.Point == near.Point && MathF.Abs(side.Approach.Z) == 2.5f &&
+            map.Recover(attempts,side,here,false,12,flat,null) == Passages.Recovery.Skip &&
+            Options(200*x,attempts,13).All(o => o.Gate.Id != near.Id) &&
+            Options(200*x,new(),13)[0].Gate == near,
+            "failed side detour excludes only that exit for this visit");
+        check(map.Recover(new(),near,here,true,14,flat,null) != Passages.Recovery.Closed &&
+            map.Recover(new(),near,near.Point,false,15,new Terrain(new World(broken:true)),null) == Passages.Recovery.Skip &&
+            Options(200*x,new(),16)[0].Gate == near,
+            "moved away while waiting or lost terrain before crossing never bans the gate");
+        var longEntry = near with { Point = x*80 };
+        var retry = new Passages.Attempts();
+        check(map.Recover(retry,longEntry,79*x,false,17,flat,null) == Passages.Recovery.Side &&
+            retry.Candidate(longEntry) is { } local && Vector3.Distance(local.Approach,longEntry.Point) < 3 &&
+            local.Approach.X < longEntry.Point.X,
+            "failed final approach stays on entrance side without returning to distant spawn");
+        attempts = new();
+        check(map.Recover(attempts,near,near.Point,true,20,flat,null) == Passages.Recovery.Closed &&
+            Options(200*x,new(),21).All(o => o.Gate.Id != near.Id) &&
+            map.Next(3,200*x,1,21)?.Id == near.Id &&
+            Options(200*x,new(),120020)[0].Gate == near && Options(200*x,attempts,120020).All(o => o.Gate.Id != near.Id),
+            "only confirmed crossing timeout excludes forward gate temporarily and for current visit");
+
+        List<AtlasTriangle> faces = [];
+        void Quad(Vector3 a,Vector3 b,Vector3 c,Vector3 d)
+        { faces.Add(new(a,b,c)); faces.Add(new(a,c,d)); }
+        Quad(new(-16,0,-16),new(-16,0,16),new(16,0,16),new(16,0,-16));
+        var open = AtlasMesh.Bake(faces);
+        Quad(new(.23f,0,-16),new(.23f,2,-16),new(.23f,2,8),new(.23f,0,8));
+        var detour = AtlasMesh.Bake(faces);
+        Quad(new(.23f,0,8),new(.23f,2,8),new(.23f,2,16),new(.23f,0,16));
+        var split = AtlasMesh.Bake(faces);
+        var start = -4*x;
+        var other = G(1,3,20,start+12*z);
+        map.Add(1,[near,other]);
+        map.Add(3,[G(3,1,10,here),G(3,1,20,here)]);
+        Passages.Option[] Compare(AtlasMesh mesh) => map.Rank(1,start,3,here,false,130000,visited,new(),mesh);
+        var candidates = Compare(detour);
+        check(candidates[0].Gate == near && Compare(split)[0].Gate == other && Compare(split).Length == 2 &&
+            Passages.Reprice(candidates,detour,start,ThreatMap.Empty,false,default) == other,
+            "prefer connected approach and measure detour, retain unknown gate for live fallback");
+        var threat = new ThreatMap(new(50,Radius:2,Margin:0),start,[new(21,123,near.Point,50)],[]);
+        var plain = Compare(open);
+        check(Passages.Reprice(plain,open,start,threat,false,default) == near &&
+            Passages.Reprice(plain,open,start,threat,true,default) == other &&
+            Passages.Reprice(plain,open,start,ThreatMap.Empty,true,default) == near &&
+            Passages.Reprice(candidates,detour,start,ThreatMap.Empty,false,new(true)) == near,
+            "safety prioritizes measured threat, no threat uses time and cancelled search keeps ranked fallback");
     }
 
     // Analytic road surfaces, not a capture of any player's district.

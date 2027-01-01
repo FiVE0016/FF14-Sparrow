@@ -13,6 +13,7 @@ internal sealed class Planner
     private readonly TravelMode mode;
     private readonly float tolerance;
     private readonly ITerrain terrain;
+    private readonly Terrain.FlightField? flight;
     private readonly IRisk risk;
     private readonly float step;
     private readonly float horizon;
@@ -41,9 +42,13 @@ internal sealed class Planner
     }
     private bool hasEdge, budgetHit;
 #if JOURNAL
-    private int sampledEdges,rejectedEdges,finishOptions;
+    private int sampledEdges,rejectedEdges,finishOptions,closeEdges;
+    private bool refinedFlight;
     internal string CandidateReport => $"局部探测 {sampledEdges} · 地形未通过 {rejectedEdges} · 到达候选 {finishOptions}"+
-        (endpoint==null?"":$" · 采用代价 {endpoint.Cost:F1}（风险 {endpoint.Risk:F1}）");
+        (refinedFlight?" · 已复查近处飞行通道":"")+
+        (closeEdges>0?$" · 飞行余量偏小候选 {closeEdges}":"")+
+        (endpoint==null?"":$" · 采用代价 {endpoint.Cost:F1}（风险 {endpoint.Risk:F1}）")+
+        (endpoint is { Margin: > 0 } ? $" · 飞行净空代价 {endpoint.Margin:F1}" : "");
 #endif
 
     internal IReadOnlyList<Vector3> Path { get; private set; } = Array.Empty<Vector3>();
@@ -54,7 +59,7 @@ internal sealed class Planner
     internal string Status { get; private set; } = "检查直线路径";
 
     internal Planner(Vector3 start, Vector3 destination, TravelMode mode, float tolerance, ITerrain terrain, IRisk risk,
-        bool widen = false)
+        bool widen = false,(Vector3 Goal,float Tolerance)? flightArrival = null)
     {
         this.start = start;
         this.destination = destination;
@@ -62,10 +67,17 @@ internal sealed class Planner
         this.widen = widen && mode == TravelMode.Ground;
         this.tolerance = Math.Max(0f, tolerance);
         this.terrain = terrain;
+        // Static guidance may ask for a short leg to a transit point. Keep
+        // landing relief tied to the caller's actual three-dimensional goal.
+        if(mode==TravelMode.Flight && terrain is Terrain air)
+            flight=air.Flight(flightArrival?.Goal??destination,flightArrival?.Tolerance??this.tolerance,start);
         this.risk = risk;
         step = mode == TravelMode.Ground ? 1.25f : 2f;
-        horizon = mode == TravelMode.Ground ? 60f : 96f;
         initialDistance = Vector3.Distance(start, destination);
+        // Limit how far a costly local detour has to be solved before it
+        // can begin. A clear direct flight can still be solved in one go.
+        horizon = mode == TravelMode.Ground ? 60f :
+            flight!=null && initialDistance>48 ? 28f : 96f;
         if (!float.IsFinite(initialDistance) || !float.IsFinite(tolerance))
             Status = "无效的寻路坐标或距离";
         else if (AtGoal(start,initialDistance))
@@ -101,7 +113,7 @@ internal sealed class Planner
         var root = new Node(start, null, 0, 0, initialDistance);
         foreach (var tick in Straight(root))
             yield return tick;
-        if (endpoint == null || endpoint.Risk > 0 || endpoint.Leap || endpoint.Detour>0)
+        if (endpoint == null || endpoint.Risk > 0 || endpoint.Leap || endpoint.Detour>0 || endpoint.Margin>0)
         {
             // Preserve a verified route into an unavoidable danger zone as a last
             // resort, while letting A* look for a safer route first.
@@ -129,8 +141,28 @@ internal sealed class Planner
                 }
             }
             else if (endpoint == null)
-                foreach (var tick in Search(root,step,mode == TravelMode.Ground ? 1500 : 1000))
+                foreach (var tick in Search(root,step,mode == TravelMode.Ground ? 1500 :
+                    direct is { Margin: > 0, Risk: 0 } ? 240 : 1000))
                     yield return tick;
+            // A shelf or a turn can fall between two flight grid layers. Search
+            // only if no usable prefix survived. A steep final approach may also
+            // be a marker below solid ground, so bound that pass more tightly.
+            var height = MathF.Abs(destination.Y - start.Y);
+            if (mode == TravelMode.Flight && endpoint == null && direct == null &&
+                initialDistance <= 8 * step && height <= 4 * step)
+            {
+                Status = "复查近处飞行通道";
+#if JOURNAL
+                refinedFlight = true;
+#endif
+                bool steep = height > 2 * step;
+                foreach (var tick in Search(root, step * .75f, steep ? 160 : 800)) yield return tick;
+                // Approaching a buried marker from a different side can cost a
+                // long detour without finding a way down. Only steer a newly
+                // refined steep route if its endpoint passed the arrival test.
+                if (steep && endpoint != null && !AtGoal(endpoint.Point, endpoint.Distance))
+                    endpoint = null;
+            }
             // A narrow opening can sit between two grid lines. A long wall
             // can require walking away from the goal beyond the first grid.
             // Try two bounded scales only when there was no usable prefix.
@@ -147,7 +179,7 @@ internal sealed class Planner
             }
             if (direct != null && (endpoint == null || (terrain is WaterSurface beach && beach.Bank(direct.Point)
                 ? !beach.Bank(endpoint.Point) || endpoint.Cost+endpoint.Distance>direct.Cost+direct.Distance
-                : endpoint.Distance > tolerance || endpoint.Cost > direct.Cost)))
+                : PreferDirect(direct,endpoint))))
                 endpoint = direct;
         }
         if (endpoint == null)
@@ -172,7 +204,8 @@ internal sealed class Planner
                 if (chain[j].Leap || Vector3.DistanceSquared(from, to) > MaxShortcut * MaxShortcut ||
                     risk.Cost(from, to) > chain[j].Risk - chain[i].Risk + 0.001f)
                     continue;
-                var clear = terrain.Clear(from, to, mode);
+                var clear = terrain.Clear(from, to, mode) && (flight is not {} air ||
+                    air.Cost(from,to,true)<=chain[j].Margin-chain[i].Margin+.001f);
                 yield return 0;
                 if (!clear)
                     continue;
@@ -187,6 +220,21 @@ internal sealed class Planner
         Status = Reached ? "已找到路线" : "已找到分段路线";
     }
 
+    private bool PreferDirect(Node direct,Node other)
+    {
+        if(flight!=null && direct.Risk==0 && other.Risk>0) return true;
+        if(flight!=null && direct.Margin>0 && other.Risk<=direct.Risk &&
+            other.Distance>tolerance && initialDistance-other.Distance>=horizon)
+        {
+            // Compare the same amount of progress. A verified distant straight
+            // line must not discard a safer local climb just because it is longer.
+            var prefix=direct;
+            while(prefix.Parent is {} p && p.Distance<=other.Distance) prefix=p;
+            return prefix.Cost+prefix.Distance<=other.Cost+other.Distance;
+        }
+        return other.Distance>tolerance || other.Cost>direct.Cost;
+    }
+
     private IEnumerable<byte> Straight(Node root)
     {
         var current = root;
@@ -197,6 +245,13 @@ internal sealed class Planner
             (int)MathF.Ceiling(MathF.Min(2048,initialDistance)/step);
         for (int i = 0; i < probes; i++)
         {
+            // Once a low corridor is confirmed, compare a local bypass before
+            // probing hundreds of metres that the climb would invalidate.
+            if(current.Margin>0 && current.Risk==0 && i*step>=horizon)
+            {
+                endpoint=current;
+                yield break;
+            }
             var delta = destination - current.Point;
             if (mode == TravelMode.Ground)
                 delta.Y = 0; // Never switch floors by aiming a ray at the destination's height.
@@ -204,8 +259,13 @@ internal sealed class Planner
             if (length < 0.0001f)
                 yield break;
             var target = length <= step ? current.Point + delta : current.Point + delta * (step / length);
-            var next = Probe(current, target);
+            var next = Probe(current, target,straight:true);
             yield return 0;
+            if(next is { Margin: > 0 } && current.Margin==0 && current.Risk==0 && i*step>=horizon)
+            {
+                endpoint=current;
+                yield break;
+            }
             if (next == null)
             {
                 if (TryApproach(current,out var at))
@@ -235,8 +295,17 @@ internal sealed class Planner
     private bool TryApproach(Node node, out Vector3 at)
     {
         at = default;
-        if (mode != TravelMode.Ground || tolerance < .3f || node.Distance > tolerance + 2.2f) return false;
+        if (tolerance < .3f || node.Distance > tolerance + 2.2f) return false;
         var delta = destination - node.Point;
+        if (mode == TravelMode.Flight)
+        {
+            // Probe an edge to the inside of the requested sphere, never a
+            // horizontal projection or a change to the caller's tolerance.
+            if (node.Distance <= tolerance) return false;
+            at = destination - delta * ((tolerance - .1f) / node.Distance);
+            return true;
+        }
+        if (mode != TravelMode.Ground) return false;
         float radius = (tolerance-.1f)*(tolerance-.1f) - delta.Y*delta.Y;
         if (!(radius > 0)) return false;
         delta.Y = 0;
@@ -279,17 +348,21 @@ internal sealed class Planner
 
             // Try the exact destination between grid points. A risky final edge must
             // compete with detours just like every other edge.
+            bool blocked = false;
             if (node.Distance <= spacing * 1.75f)
             {
                 var target = destination;
                 if (ground)
                     target.Y = node.Point.Y;
                 var last = Probe(node, target);
+                blocked = last == null;
                 yield return 0;
                 if (last != null && AtGoal(last.Point,last.Distance))
                     ConsiderGoal(last);
             }
-            if (TryApproach(node,out var at))
+            // A cheaper point at the edge of a hover sphere may no longer
+            // have support underneath. Prefer the verified precise approach.
+            if ((ground || blocked) && TryApproach(node,out var at))
             {
                 var edge = Probe(node,at);
                 yield return 0;
@@ -306,7 +379,7 @@ internal sealed class Planner
                 // On the ground another floor may exist at the same X/Z, so get its
                 // actual height before checking the cost map.
                 if ((!ground || water!=null) && best.TryGetValue(Key(target,spacing), out float known) &&
-                    known <= node.Cost + Vector3.Distance(node.Point, target))
+                    known <= node.Cost + Vector3.Distance(node.Point, target)*(1+(flight?.KnownPenalty(target)??0)))
                     continue;
                 var next = Probe(node, target);
                 yield return 0;
@@ -362,7 +435,7 @@ internal sealed class Planner
             endpoint = candidate;
     }
 
-    private Node? Probe(Node parent, Vector3 target)
+    private Node? Probe(Node parent, Vector3 target,bool straight=false)
     {
 #if JOURNAL
         sampledEdges++;
@@ -389,12 +462,16 @@ internal sealed class Planner
             if(remaining>tolerance)
                 detour+=3*Math.Max(0,remaining-initialDistance+Math.Min(4,initialDistance*.3f));
         }
-        float cost = parent.Cost + length + penalty + detour + (leap?2.4f:0);
+        float margin=flight?.Cost(parent.Point,point,straight)??0;
+        float cost = parent.Cost + length + penalty + detour + margin + (leap?2.4f:0);
         if(!float.IsFinite(cost)) water?.Audit.Reject("近期受阻方向",point);
         if (!(length > 0.0001f) || !float.IsFinite(cost))
             return null;
+#if JOURNAL
+        if(margin>0) closeEdges++;
+#endif
         hasEdge = true;
-        return new Node(point, parent, cost, parent.Risk + penalty,remaining,leap,detour);
+        return new Node(point, parent, cost, parent.Risk + penalty,remaining,leap,detour,parent.Margin+margin);
     }
 
     private Cell Key(Vector3 point,float spacing)
@@ -407,5 +484,5 @@ internal sealed class Planner
 
     private readonly record struct Cell(int X, int Y, int Z);
     private sealed record Node(Vector3 Point, Node? Parent, float Cost, float Risk, float Distance,
-        bool Leap=false,float Detour=0);
+        bool Leap=false,float Detour=0,float Margin=0);
 }

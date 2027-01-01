@@ -25,6 +25,7 @@ public sealed partial class Plugin
     }
 
     private enum Segment { Choose, Approach, Enter, Wait, Goal }
+    private sealed record GateChoice(Vector3 Start, AtlasMesh Mesh, bool Safe, long At, Gate Fallback, Task<Gate> Work);
 
     private sealed class Journey(ulong owner, uint area, Vector3 at, float radius, bool flag, long now)
     {
@@ -37,8 +38,10 @@ public sealed partial class Plugin
         internal readonly HashSet<uint> Seen = [];
         internal Segment Stage;
         internal Gate Gate;
-        internal long Waiting, Loading = -1;
-        internal bool ChangingArea;
+        internal long Waiting, Unready, Loading = -1;
+        internal bool ChangingArea, LeftExit;
+        internal Passages.Attempts Attempts = new();
+        internal GateChoice? Selection;
         internal (ulong Actor, uint Instance, Vector3 Position)? Landing;
         internal int Failed;
         internal bool Crossing => Stage is Segment.Approach or Segment.Enter or Segment.Wait;
@@ -74,7 +77,7 @@ public sealed partial class Plugin
             flags[ConditionFlag.Diving] || drive.Manual || objects.LocalPlayer is not { IsDead:false } me)
             return 0;
         var near = new Vector3(pin.X,me.Position.Y,pin.Y);
-        if (!Valid(near) || !terrain.FlightGoal(near,out var goal)) return 0;
+        if (!Valid(near) || !FlightDestination(near,out var goal)) return 0;
         return Begin(goal,1.5f,TravelMode.Flight,true,false,0);
     }
 
@@ -190,6 +193,7 @@ public sealed partial class Plugin
                     !(Vector3.DistanceSquared(position,restored.Position) <= 4))
                 { Finish(Phase.Cancelled,"角色或位置已变化，停止前往出口"); return true; }
                 leg.Loading = -1;
+                if (leg.Stage == Segment.Wait) leg.Waiting = now;
                 refresh = true;
                 message = "角色已恢复，重新核对出口路线";
                 return true;
@@ -224,6 +228,9 @@ public sealed partial class Plugin
             leg.Loading = -1;
             leg.ChangingArea = false;
             leg.Failed = 0;
+            leg.Attempts = new();
+            leg.Selection = null;
+            leg.Unready = 0;
             message = $"已进入区域 {zone}，按实际落点继续";
             return true;
         }
@@ -233,16 +240,19 @@ public sealed partial class Plugin
         if (route?.State == Phase.Active) return false;
         if (!scene.Ready)
         {
-            if (leg.Waiting == 0) leg.Waiting = now;
-            if (now - leg.Waiting > 15000) Finish(Phase.Failed,"等待出口地形加载超时");
+            if (leg.Unready == 0) leg.Unready = now;
+            if (now - leg.Unready > 15000) Finish(Phase.Failed,"等待出口地形加载超时");
             return true;
         }
+        if (leg.Unready != 0 && leg.Stage == Segment.Wait) leg.Waiting = now;
+        leg.Unready = 0;
+        position = me.Position;
         if (leg.Stage == Segment.Wait)
         {
+            if (!leg.Gate.Reached(position)) leg.LeftExit = true;
             if (now-leg.Waiting >= 4500) RetryGate(leg,now);
             return true;
         }
-        position = me.Position;
         leg.Waiting = 0;
         Vector3 goal;
         float radius;
@@ -258,17 +268,20 @@ public sealed partial class Plugin
         else if (leg.Stage == Segment.Enter)
         {
             goal = leg.Gate.Point;
-            radius = 1.3f;
+            radius = Gate.Radius;
         }
         else
         {
             if (!MapsReady()) return true;
-            if (passages.Next(zone,position,leg.Destination,now,zone==atlasZone?atlas:null) is not { } gate || leg.Seen.Contains(gate.To))
-            { Finish(Phase.Failed,"未找到已核实的免费步行通路，需要其他交通方式"); return true; }
+            if (ChooseGate(leg,now) is not { } gate)
+            {
+                if (leg.Selection == null) Finish(Phase.Failed,"未找到已核实的免费步行通路，需要其他交通方式");
+                return true;
+            }
             leg.Gate = gate;
             leg.Stage = Segment.Approach;
             goal = gate.Approach;
-            radius = 3;
+            radius = leg.Attempts.Tried(gate) ? 1 : 3;
         }
         wait = new();
         waitingForScene = refresh = wasFlying = false;
@@ -280,13 +293,58 @@ public sealed partial class Plugin
         return false;
     }
 
+    private Gate? ChooseGate(Journey leg,long now)
+    {
+        var mesh = zone == atlasZone ? atlas : null;
+        bool safe = settings.Avoid && settings.Preference == RoutePreference.Safest;
+        if (leg.Selection is { } pending)
+        {
+            if (pending.Mesh == mesh && pending.Safe == safe && Vector3.DistanceSquared(position,pending.Start) <= 4)
+            {
+                if (!pending.Work.IsCompleted && now-pending.At < 120) return null;
+                leg.Selection = null;
+                if (pending.Work.IsFaulted) _ = pending.Work.Exception;
+                return pending.Work.IsCompletedSuccessfully ? pending.Work.Result : pending.Fallback;
+            }
+            leg.Selection = null;
+        }
+        var start = position;
+        var options = passages.Rank(zone,start,leg.Destination,leg.Point,leg.Flag,now,leg.Seen,leg.Attempts,mesh);
+        if (options.Length == 0) return null;
+        var first = options[0].Gate;
+        if (mesh == null || options.Length < 2 || !options[1].Connected) return first;
+
+        // Send only immutable snapshots to the worker. A stale result cannot
+        // resume a cancelled journey or overwrite the next area's choice.
+        var danger = Capture();
+        var lifetime = atlasLifetime?.Token ?? default;
+        var work = Task.Run(() =>
+        {
+            long left = 90 - (Environment.TickCount64 - now);
+            if (left <= 0 || lifetime.IsCancellationRequested) return first;
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            budget.CancelAfter((int)left);
+            return Passages.Reprice(options,mesh,start,danger,safe,budget.Token);
+        });
+        leg.Selection = new(start,mesh,safe,now,first,work);
+        message = "正在比较免费出口的实际路程";
+        return null;
+    }
+
     private void RetryGate(Journey leg,long now)
     {
-        passages.Reject(leg.Gate,now);
-        if (++leg.Failed >= 4) { Finish(Phase.Failed,"该区域的出口多次受阻"); return; }
+        var recovery = passages.Recover(leg.Attempts,leg.Gate,position,leg.Stage == Segment.Wait && !leg.LeftExit,
+            now,terrain,zone == atlasZone ? atlas : null);
+        if (recovery != Passages.Recovery.Side && ++leg.Failed >= 4)
+        { Finish(Phase.Failed,"该区域的出口多次受阻"); return; }
         leg.Stage = Segment.Choose;
         route = null;
-        message = "出口受阻，改查其他出口";
+        message = recovery switch
+        {
+            Passages.Recovery.Side => "接近出口受阻，改查侧方路线",
+            Passages.Recovery.Skip => "无法接近该出口，本次改查其他出口",
+            _ => "已到出口但未换区，暂时改查其他出口"
+        };
     }
 
     private void EndLeg(long now)
@@ -304,6 +362,7 @@ public sealed partial class Plugin
         else
         {
             leg.Stage = Segment.Wait;
+            leg.LeftExit = false;
             leg.Waiting = now;
             message = $"已到出口，等待游戏确认进入区域 {leg.Gate.To}";
         }

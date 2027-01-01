@@ -29,16 +29,17 @@ public sealed partial class Plugin
     private void ReplayPanel()
     {
         bool narrow=ImGui.GetContentRegionAvail().X<ImGui.GetFontSize()*35;
-        if(ImGui.Button("返回导航")) { replayMode=false;playAt=0;return; }
-        ImGui.SameLine();
-        if(ImGui.Button(mapOnly?"还原":"大图")) ToggleMap();
-        ImGui.SameLine();
+        if(mapOnly)
+        {
+            if(ImGui.Button("返回导航")) { Open();return; }
+            ImGui.SameLine();
+        }
         if(ImGui.Button("刷新记录")) OpenReplay();
-        if(!narrow) ImGui.SameLine();
+        if(!narrow || !mapOnly) ImGui.SameLine();
         ImGui.TextColored(Amber,settings.RecordRoutes?"故障回放 · 只读":"只读回放 · 记录已关闭");
         if(historyTapes.FirstOrDefault(t=>t.Fault) is {} recent)
         {
-            ImGui.SameLine();
+            if(!narrow) ImGui.SameLine();
             if(ImGui.Button("最近异常")) SelectReplay(recent);
         }
         if(reading is { IsCompleted:true } task)
@@ -103,7 +104,7 @@ public sealed partial class Plugin
         if(ImGui.Button("上个异常")) Seek(tape.Find(replayIndex-1,-1,true));
         ImGui.SameLine();
         if(ImGui.Button("下个异常")) Seek(tape.Find(replayIndex+1,1,true));
-        if(narrow || ImGui.GetContentRegionAvail().X>112) ImGui.SameLine();
+        if(ImGui.GetContentRegionAvail().X>21*ImGui.GetFontSize() || narrow) ImGui.SameLine();
         if(ImGui.Button(focusedReplay?"看全程":"看局部")) focusedReplay=!focusedReplay;
 
         int ms=frames[replayIndex].Ms;

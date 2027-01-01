@@ -10,12 +10,16 @@ using LocalToolkit.Styling;
 
 namespace Sparrow;
 
+public enum RoutePreference { Fastest, Cheapest, Safest }
+
 [Serializable]
 public sealed class Settings : IPluginConfiguration
 {
     public int Version { get; set; } = 1;
     public bool Avoid = true, UseSites = true, AllowIpc = true;
     public bool RecordRoutes = true;
+    public RoutePreference Preference { get; set; } = RoutePreference.Fastest;
+    public Dictionary<string,uint>? UiColors { get; set; }
     public float Radius = 15f, Margin = 3f;
 }
 
@@ -167,13 +171,17 @@ public sealed partial class Plugin : IDalamudPlugin
             start.RegisterFunc((target, tolerance, mode) => Ready && mode is >= 0 and <= 2
                 ? Begin(target, tolerance, (TravelMode)mode, true, false, 0) : 0);
             unregister.Push(start.UnregisterFunc);
+            var retarget = pi.GetIpcProvider<ulong, Vector3, bool>("Sparrow.Retarget");
+            retarget.RegisterFunc(Retarget);
+            unregister.Push(retarget.UnregisterFunc);
             var state = pi.GetIpcProvider<ulong, int>("Sparrow.State");
             state.RegisterFunc(id => !framework.IsInFrameworkUpdateThread || id == 0 ? 0 :
                 id == ticket && ActiveLeg ? (int)Phase.Active : history.GetValueOrDefault(id));
             unregister.Push(state.UnregisterFunc);
             var driving = pi.GetIpcProvider<ulong, bool>("Sparrow.Driving");
             driving.RegisterFunc(id => framework.IsInFrameworkUpdateThread &&
-                (directSlide && Busy && id != 0 && id == ticket && external && drive.Driving ||
+                ((directSlide || transfer?.Stage==AirTransfer.Step.Descend) &&
+                 ActiveLeg && id != 0 && id == ticket && external && drive.Driving ||
                  route?.Driving(id, ticket, external, drive.Driving) == true));
             unregister.Push(driving.UnregisterFunc);
             var stop = pi.GetIpcProvider<ulong, bool>("Sparrow.Stop");
@@ -187,44 +195,51 @@ public sealed partial class Plugin : IDalamudPlugin
             RegisterGround();
             RegisterTravel();
             if (!commands.AddHandler("/sparrow", new CommandInfo(Command) {
-                HelpMessage = "打开导航。guide 新手教程 · map 路线图 · flag 跨区旗标 · target 目标 · go X Y Z 坐标 · travel 区域号 X Y Z · replay 故障回放 · stop 停止" }))
+                HelpMessage = "打开导航。help 使用说明 · guide 新手教程 · settings 设置 · map 路线图 · flag 跨区旗标 · target 目标 · go X Y Z 坐标 · travel 区域号 X Y Z · replay 故障回放 · stop 停止" }))
                 throw new InvalidOperationException("命令 /sparrow 已被占用。");
             unregister.Push(() => commands.RemoveHandler("/sparrow"));
             framework.Update += Update;
             pi.UiBuilder.Draw += Draw;
             pi.UiBuilder.OpenMainUi += Open;
-            pi.UiBuilder.OpenConfigUi += Open;
+            pi.UiBuilder.OpenConfigUi += OpenSettings;
             log.Information("[SPARROW] 导航已就绪，移动接口 {Available}，自动避怪 {Avoid}", drive.Available, settings.Avoid);
         }
         catch { Dispose(); throw; }
     }
 
-    private void Open()
+    private enum Panel { Navigation, Review, Settings, Manual }
+    private Panel panel;
+    private int manualTab;
+
+    private void SelectPanel(Panel next)
     {
-        guideMode = false;
+        if (mapOnly && next!=panel) ToggleMap();
+        panel = next;
+        playAt = 0;
+        if (next==Panel.Review) OpenReplay();
         open = true;
     }
+
+    private void Open() => SelectPanel(Panel.Navigation);
+    private void OpenSettings() => SelectPanel(Panel.Settings);
 
     private void OpenGuide()
     {
         if (guide == null) return;
-        playAt = 0;
-        replayMode = false;
-        if (mapOnly) ToggleMap();
-        guideMode = true;
+        SelectPanel(Panel.Manual);
+        manualTab = 1;
         guide.Restart();
-        open = true;
     }
 
     private void Command(string cmd, string args)
     {
         args = args.Trim().ToLowerInvariant();
         if (args == "guide") { OpenGuide(); return; }
-        guideMode = false;
         if (args == "stop") { RequestStop(); return; }
-        open = true;
-        if (args=="replay") { OpenReplay(); return; }
-        replayMode=false;
+        if (args is "help" or "manual") { manualTab=0; SelectPanel(Panel.Manual); return; }
+        if (args is "settings" or "config") { OpenSettings(); return; }
+        if (args=="replay") { SelectPanel(Panel.Review); return; }
+        Open();
         if (args == "map") { mapOnly = true; ResetMapView(); }
         else if (args != "") pending = new(args,false);
     }
@@ -273,7 +288,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 }
                 if (!inspect) { Remember(flag.TerritoryId,near,radius,mode,flag:true); return; }
                 if (!Valid(near) || !(mode == TravelMode.Flight
-                    ? terrain.FlightGoal(near, out goal) : PinFloor(near, out goal)))
+                    ? FlightDestination(near, out goal) : PinFloor(near, out goal)))
                 { message = "无法确认旗标所在地面，请接近后重试或输入三维坐标"; return; }
                 break;
             case "travel" when parts.Length == (inspect ? 6 : 5) && parts[0] != "fly":
@@ -334,7 +349,7 @@ public sealed partial class Plugin : IDalamudPlugin
         var localTerrain = LegTerrain(mode);
         var now = Environment.TickCount64;
         route = new(localTerrain, position, target, tolerance, mode, risk, now, inspect, submitted,
-            mode == TravelMode.Ground ? GroundObstacles(target,now) : null);
+            mode == TravelMode.Ground ? GroundObstacles(target,now) : null, Experience(mode));
         activity.Set(!inspect);
         ticket = ++counter;
 #if JOURNAL
@@ -351,6 +366,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private void Finish(Phase state, string reason)
     {
         RecordRoute(state,reason);
+        DropTransfer();
 #if JOURNAL
         var recordedReason = reason;
 #endif
@@ -436,6 +452,8 @@ public sealed partial class Plugin : IDalamudPlugin
             long now = Environment.TickCount64;
             if (Interlocked.Exchange(ref stopRequested,0) != 0) { StopRequested(); return; }
             CheckNavigationOwner();
+            if (!client.IsLoggedIn || client.IsPvP || flags[ConditionFlag.LoggingOut] ||
+                flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51]) spatial.Clear();
             if (obstacles.Bound)
             {
                 if (!client.IsLoggedIn || client.IsPvP || flags[ConditionFlag.LoggingOut] ||
@@ -527,6 +545,9 @@ public sealed partial class Plugin : IDalamudPlugin
             }
             waitingForScene = false;
             risk = boundGround ? ThreatMap.Empty : Capture();
+            if (!landed) TrackMovingTarget(now);
+            if (TickTransfer(now,flying,landed)) return;
+            route.Airborne=flying;
             bool airborne=flags[ConditionFlag.Jumping] || flags[ConditionFlag.Jumping61];
             bool swimmingNow=!boundGround && route.Mode==TravelMode.Ground && Swimming;
             if(route.ShoreJump && !swimmingNow && !airborne && !terrain.DryFooting(position))
@@ -562,7 +583,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 route.Tick(position, risk, now, revalidate, paused);
             }
             message = route.Status;
-            if (route.State != Phase.Active) { EndLeg(now); return; }
+            if (route.State != Phase.Active) { if (!ContinueTransfer(now,flying)) EndLeg(now); return; }
             if (landed) { Finish(Phase.Failed, "已着陆，停止飞行导航"); return; }
             if (trip is { Crossing:true } crossing)
                 message = $"步行 {zone} → {crossing.Gate.To} · 目的地 {crossing.Destination} · {message}";
@@ -618,7 +639,7 @@ public sealed partial class Plugin : IDalamudPlugin
         framework.Update -= Update;
         pi.UiBuilder.Draw -= Draw;
         pi.UiBuilder.OpenMainUi -= Open;
-        pi.UiBuilder.OpenConfigUi -= Open;
+        pi.UiBuilder.OpenConfigUi -= OpenSettings;
         activity.Dispose();
         drive.Dispose();
         while (unregister.TryPop(out var release)) release();

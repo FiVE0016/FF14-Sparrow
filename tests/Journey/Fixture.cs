@@ -271,11 +271,13 @@ namespace Sparrow
     }
     public sealed partial class Plugin
     {
-        private bool mapOnly, guideMode;
+        private bool mapOnly;
         private void ToggleMap() => mapOnly = !mapOnly;
         private void ResetMapView() {}
-        private void Draw() => _ = mapOnly || guideMode || open;
+        private void Draw() => _ = mapOnly || panel==Panel.Manual && manualTab==1 || open;
         internal bool AtGate => trip?.Stage == Segment.Wait;
+        internal Gate? ActiveExit => trip?.Gate;
+        internal void PreviouslyVisited(uint area) => trip!.Seen.Add(area);
         internal bool Active => activity.On;
         internal int Jumps => drive.GroundJumps;
         internal bool JumpActive => route?.JumpActive==true;
