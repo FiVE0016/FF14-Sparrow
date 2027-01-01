@@ -6,6 +6,7 @@ using Dalamud.Game.Command;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using LocalToolkit.Styling;
 
 namespace Sparrow;
 
@@ -28,6 +29,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly ICondition flags;
     private readonly ICommandManager commands;
     private readonly IPluginLog log;
+    private readonly StarterGuide guide;
     private readonly Drive drive;
     private readonly Scene scene = new();
     private readonly Terrain terrain;
@@ -117,6 +119,7 @@ public sealed partial class Plugin : IDalamudPlugin
         ICondition flags, IDataManager data, ICommandManager commands, ITargetManager targets,
         IGameInteropProvider interop, IPluginLog log, IGameConfig config, IPlayerState identity)
     {
+        log.Information("[卫月环境] {Runtime}", DalamudRuntime.Current);
         this.pi = pi;
         this.identity = identity;
         this.data = data;
@@ -127,6 +130,22 @@ public sealed partial class Plugin : IDalamudPlugin
         this.targets = targets;
         this.commands = commands;
         this.log = log;
+        guide = new StarterGuide(pi, log, "/sparrow", "在附近插一个旗标，看看 SPARROW 怎样规划路线。",
+            new StarterGuide.Step("在地图上插旗",
+                "在非 PvP 区域打开游戏地图，按住 Ctrl 并右键点击想去的位置。第一次可以选同一张地图上看得见的地方。",
+                "输入 /sparrow 可以随时返回导航页。"),
+            new StarterGuide.Step("先预览路线",
+                "点击「预览旗标」只计算路线，角色会留在原地。双击路线图可放大或还原，用滚轮缩放、拖动平移。点击「适应路线」可看全程，窄窗口中叫「全览」。",
+                "也可以输入 /sparrow preview flag。路线图只显示当前区域。"),
+            new StarterGuide.Step("出发与停止",
+                "点击「前往旗标」开始移动，按钮会变成「停止前往」。再次点击即可停止。跨区前先着陆，SPARROW 会寻找免费的地图出口。",
+                "关闭窗口后仍会导航。输入 /sparrow stop 可停止自主导航并清除待恢复目标。"),
+            new StarterGuide.Step("让其他插件请求导航",
+                "在「设置」的「联动与操作」中勾选「允许 WAYFINDER 等插件请求导航」。接到请求后，SPARROW 会显示本段路线。",
+                "要结束整趟外部行程，请在发起导航的插件里停止。"),
+            new StarterGuide.Step("排查卡住的路段",
+                "在「设置」里开启「在本机记录寻路与故障回放」。遇到绕路或停顿时，打开「故障回放」（窄窗口中叫「回放」），选中那趟记录，点击「下个异常」查看附近几帧。",
+                "输入 /sparrow replay 可打开只读回放，不会让角色重走路线。"));
         settings = pi.GetPluginConfig() as Settings ?? new();
 #if JOURNAL
         JourneyJournal.Attach("Sparrow",()=>pi.GetPluginConfigDirectory());
@@ -168,7 +187,7 @@ public sealed partial class Plugin : IDalamudPlugin
             RegisterGround();
             RegisterTravel();
             if (!commands.AddHandler("/sparrow", new CommandInfo(Command) {
-                HelpMessage = "打开导航。map 路线图 · flag 跨区旗标 · target 目标 · go X Y Z 坐标 · travel 区域号 X Y Z · stop 停止" }))
+                HelpMessage = "打开导航。guide 新手教程 · map 路线图 · flag 跨区旗标 · target 目标 · go X Y Z 坐标 · travel 区域号 X Y Z · replay 故障回放 · stop 停止" }))
                 throw new InvalidOperationException("命令 /sparrow 已被占用。");
             unregister.Push(() => commands.RemoveHandler("/sparrow"));
             framework.Update += Update;
@@ -180,10 +199,28 @@ public sealed partial class Plugin : IDalamudPlugin
         catch { Dispose(); throw; }
     }
 
-    private void Open() => open = true;
+    private void Open()
+    {
+        guideMode = false;
+        open = true;
+    }
+
+    private void OpenGuide()
+    {
+        if (guide == null) return;
+        playAt = 0;
+        replayMode = false;
+        if (mapOnly) ToggleMap();
+        guideMode = true;
+        guide.Restart();
+        open = true;
+    }
+
     private void Command(string cmd, string args)
     {
         args = args.Trim().ToLowerInvariant();
+        if (args == "guide") { OpenGuide(); return; }
+        guideMode = false;
         if (args == "stop") { RequestStop(); return; }
         open = true;
         if (args=="replay") { OpenReplay(); return; }
@@ -251,7 +288,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 { message = "请输入有效的三维世界坐标"; return; }
                 break;
             default:
-                message = "/sparrow flag、target、go X Y Z、travel 区域号 X Y Z 或 stop";
+                message = "/sparrow guide、flag、target、go X Y Z、travel 区域号 X Y Z 或 stop";
                 return;
         }
         if (inspect) Begin(goal, radius, mode, false, true, ignore);
@@ -272,7 +309,7 @@ public sealed partial class Plugin : IDalamudPlugin
             !scene.Ready || objects.LocalPlayer is not { IsDead: false } me ||
             !Valid(target) || !Valid(me.Position) || !float.IsFinite(tolerance) || tolerance is < .1f or > 50f)
         { message = "场景或坐标不可用"; return 0; }
-        if (!inspect && drive.Manual) { message = "玩家正在控制移动"; return 0; }
+        if (!inspect && drive.Manual) { message = drive.InterruptReason; return 0; }
         if (!inspect && (!drive.Available || mode == TravelMode.Ground && Natural != mode ||
             mode == TravelMode.Dive && !flags[ConditionFlag.Diving] ||
             mode == TravelMode.Flight && (!flags[ConditionFlag.Mounted] || flags[ConditionFlag.Diving])))
@@ -315,8 +352,7 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         RecordRoute(state,reason);
 #if JOURNAL
-        if(!preview && JourneyJournal.Active)
-            JourneyJournal.End(state==Phase.Arrived?"导航到达":state==Phase.Cancelled?"导航让出":"导航受阻",reason,state==Phase.Failed);
+        var recordedReason = reason;
 #endif
         // A caller can release an individual ticket before retrying the
         // same trip. Only physical observations survive, never its controls.
@@ -330,6 +366,15 @@ public sealed partial class Plugin : IDalamudPlugin
             reason = pendingRoute.Status(now);
         }
         drive.Stop();
+#if JOURNAL
+        if (!preview && JourneyJournal.Active)
+        {
+            if (settings.RecordRoutes)
+                JourneyJournal.Motion(state == Phase.Arrived ? "到达" : state == Phase.Cancelled ? "让出" : "受阻",
+                    (external ? "外部导航" : "自主导航") + " · " + recordedReason);
+            JourneyJournal.End(state==Phase.Arrived?"导航到达":state==Phase.Cancelled?"导航让出":"导航受阻",recordedReason,state==Phase.Failed);
+        }
+#endif
         activity.Dispose();
         message = reason;
         if (trip == null && route == null) return;

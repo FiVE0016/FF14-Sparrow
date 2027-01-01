@@ -10,7 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../Sparrow/*.cs"
-             Exclude="../../Sparrow/Window.cs;../../Sparrow/ReplayWindow.cs;../../Sparrow/Scene.cs;../../Sparrow/Drive.cs;../../Sparrow/ThreatSensor.cs;../../Sparrow/TravelActivity.cs;../../Sparrow/JumpEvidence.Game.cs" />
+             Exclude="../../Sparrow/Window.cs;../../Sparrow/ReplayWindow.cs;../../Sparrow/StarterGuide.cs;../../Sparrow/CompanionPlugins.cs;../../Sparrow/Scene.cs;../../Sparrow/Drive.cs;../../Sparrow/ThreatSensor.cs;../../Sparrow/TravelActivity.cs;../../Sparrow/JumpEvidence.Game.cs" />
     <Reference Include="Lumina" HintPath="$(DALAMUD_HOME)/Lumina.dll" />
     <Reference Include="Lumina.Excel" HintPath="$(DALAMUD_HOME)/Lumina.Excel.dll" />
   </ItemGroup>

@@ -193,7 +193,8 @@ internal sealed unsafe class Drive : IDisposable
         const MouseButtonFlags both = MouseButtonFlags.LBUTTON | MouseButtonFlags.RBUTTON;
         ref var pad = ref input->GamepadInputs;
         bool autorun = InputManager.IsAutoRunning();
-        bool physical = (input->CursorInputs.MouseButtonHeldFlags & both) == both ||
+        bool mouse = (input->CursorInputs.MouseButtonHeldFlags & both) == both;
+        bool physical = mouse ||
             pad.LeftStickLeft > .15f || pad.LeftStickRight > .15f || pad.LeftStickDown > .15f || pad.LeftStickUp > .15f;
         bool direct = autorun || physical;
         bool key = false,confirmed=false;
@@ -211,6 +212,12 @@ internal sealed unsafe class Drive : IDisposable
             var clientFrame=FFXIVClientStructs.FFXIV.Client.System.Framework.Framework.Instance();
             playerControl=clientFrame!=null && !clientFrame->WindowInactive && (physical || confirmed || jump);
             ObserveInput(playerControl ? DrivePolicy.Evidence.Control : DrivePolicy.Evidence.External);
+#if JOURNAL
+            inputEvidence |= playerControl ? DrivePolicy.Evidence.Control : DrivePolicy.Evidence.External;
+            inputReason = playerControl ? mouse ? "前台鼠标双键" : physical ? "前台手柄摇杆" :
+                jump ? "已核实跳跃按键" : "前台移动或取消键与游戏绑定匹配" :
+                autorun ? "自动跑步已开启" : key ? "仅游戏按键状态" : physical ? "设备输入未核实" : "仅原始移动轴";
+#endif
         }
         else if(axes) ObserveInput(DrivePolicy.Evidence.External);
         return kind;
@@ -406,14 +413,101 @@ internal sealed unsafe class Drive : IDisposable
     }
     internal int FlightJumpCount { get; private set; }
 #if JOURNAL
-    // Only primitives observed in the already running input callbacks.
-    // No extra input queries, actions, logging or formatting in a hook.
-    private long axisAt,priorMotionAt;
-    private float appliedLeft,appliedForward;
-    internal string AxisObservation(long now) =>
-        (now-axisAt is <0 or >200 || axisAt==0 ? "近期无快雀轴输出" :
-          $"近期快雀轴 左 {appliedLeft:F2} 前 {appliedForward:F2}")+
-        (priorMotionAt>0 && now-priorMotionAt is >=0 and <=200?" · 原轴有输入":"");
+    // Capture values only. The input callbacks never format text, retain
+    // pointers or write a journal page. Do not refresh output time on replay.
+    private readonly record struct Axes(long At, TravelMode Mode, bool Legacy, Vector4 Before,
+        Vector4 After, Vector2 Direction, bool Written);
+    private Axes lastAxes, pendingWrite, pendingNative, previousWrite;
+    private Vector2 worldDirection;
+    private DrivePolicy.Evidence inputEvidence;
+    private string inputReason = "";
+    private long nextWrite, nextNative, nextTurn, nextControl, nextStart, nextStop;
+    private bool writing;
+
+    private void CaptureAxes(Vector4 before, Vector4 after, bool wrote)
+    {
+        var output = wrote && (after.X != 0 || after.Y != 0 || after.Z != 0);
+        if (output) JourneyJournal.OutputMotion();
+        else if (!framework.IsInFrameworkUpdateThread) return;
+        lastAxes = new(Environment.TickCount64, mode, legacy, before, after, worldDirection, output);
+        if (output) pendingWrite = lastAxes;
+        else if (before != Vector4.Zero) pendingNative = lastAxes;
+    }
+
+    private static string Describe(Axes sample)
+    {
+        bool airMode = sample.Mode != TravelMode.Ground;
+        string Pair(Vector4 v) => airMode ? $"{v.X:G3}/{v.Y:G3}/{v.Z:G3}" : $"{v.X:G3}/{v.Y:G3}";
+        var axes = airMode ? "左/前/仰" : "左/前";
+        var result = sample.Written ? $"写后 {Pair(sample.After)}" : "未写入";
+        return $"{axes} 原轴 {Pair(sample.Before)} → {result} · 转向 {sample.Before.W:G3}（未改）";
+    }
+
+    internal string AxisObservation(long now) => lastAxes.At > 0 && now - lastAxes.At is >= 0 and <= 200
+        ? Describe(lastAxes) : "近期无轴采样";
+
+    internal void FlushMotion(bool recording)
+    {
+        var sent = pendingWrite;
+        var native = pendingNative;
+        var evidence = inputEvidence;
+        pendingWrite = pendingNative = default;
+        inputEvidence = default;
+        if (!recording)
+        {
+            previousWrite = lastAxes = default;
+            writing = false;
+            return;
+        }
+        var now = Environment.TickCount64;
+        if (sent.At != 0)
+        {
+            var previous = previousWrite;
+            var recent = writing && previous.Mode == sent.Mode && sent.At - previous.At is >= 0 and <= 350;
+            var reversed = recent && DrivePolicy.Reversed(previous.Direction, sent.Direction);
+            var axisTurn = recent && DrivePolicy.Reversed(new(previous.After.X,previous.After.Y),
+                new(sent.After.X,sent.After.Y));
+            if ((reversed || axisTurn) && now >= nextTurn)
+            {
+                nextTurn = now + 750;
+                JourneyJournal.Motion("方向突变", (reversed ? "目标方向" : "相对移动轴") +
+                    $"变化至少 120° · 间隔 {sent.At-previous.At} 毫秒 · 上次左/前 {previous.After.X:G3}/{previous.After.Y:G3} · " +
+                    Describe(sent));
+            }
+            if (now >= nextStart && (!writing || now >= nextWrite || previous.Mode != sent.Mode))
+            {
+                var kind = sent.Mode switch { TravelMode.Flight => "飞行", TravelMode.Dive => "潜水", _ => "地面" };
+                JourneyJournal.Motion(writing ? "持续写入" : "开始写入",
+                    $"{kind} · {(sent.Legacy ? "镜头" : "角色")}朝向 · {Describe(sent)}");
+                nextWrite = now + 2000;
+                nextStart = now + 500;
+            }
+            previousWrite = sent;
+            writing = true;
+        }
+        if (native.At != 0 && now >= nextNative)
+        {
+            nextNative = now + 750;
+            JourneyJournal.Motion("保留原轴", Describe(native), source:"来源未明");
+        }
+        if (evidence != 0 && now >= nextControl)
+        {
+            nextControl = now + 750;
+            JourneyJournal.Motion("输入让出", inputReason, source: DrivePolicy.Source(evidence));
+        }
+        if (writing && (!Driving || native.At > previousWrite.At || now - previousWrite.At > 250))
+            StopMotion(!Driving ? Status : native.At > previousWrite.At ? "保留原轴" : "超过 250 毫秒未见新写入");
+    }
+
+    private void StopMotion(string reason)
+    {
+        if (!writing) return;
+        writing = false;
+        var now = Environment.TickCount64;
+        if (now < nextStop) return;
+        nextStop = now + 500;
+        JourneyJournal.Motion("停写", $"{reason} · 末次轴输出距今 {now-previousWrite.At} 毫秒");
+    }
 #endif
 
     private void OnWalk(void* controller, float* left, float* forward, float* turn, byte* strafe, byte* extra, byte additive)
@@ -422,12 +516,18 @@ internal sealed unsafe class Drive : IDisposable
         if (!armed || mode != TravelMode.Ground || additive != 0 || controller == null ||
             left == null || forward == null || turn == null) return;
         var input = *left != 0 || *forward != 0 || *turn != 0;
-        if (!ReadAxes(input, out var x, out var z, out _)) return;
-        *left = x;
-        *forward = z;
-        ObserveInput(DrivePolicy.Evidence.Output);
 #if JOURNAL
-        appliedLeft=x;appliedForward=z;axisAt=Environment.TickCount64;
+        var before = new Vector4(*left, *forward, 0, *turn);
+#endif
+        var wrote = ReadAxes(input, out var x, out var z, out _);
+        if (wrote)
+        {
+            *left = x;
+            *forward = z;
+            ObserveInput(DrivePolicy.Evidence.Output);
+        }
+#if JOURNAL
+        CaptureAxes(before, wrote ? new(*left, *forward, 0, *turn) : before, wrote);
 #endif
     }
 
@@ -436,21 +536,24 @@ internal sealed unsafe class Drive : IDisposable
         air!.Original(controller, axes);
         if (!armed || mode == TravelMode.Ground || controller == null || axes == null) return;
         var input = axes->Forward != 0 || axes->Left != 0 || axes->Pitch != 0 || axes->Turn != 0;
-        if (!ReadAxes(input, out var x, out var z, out var pitch)) return;
-        axes->Left = x;
-        axes->Forward = z;
-        axes->Pitch = pitch;
-        ObserveInput(DrivePolicy.Evidence.Output);
 #if JOURNAL
-        appliedLeft=x;appliedForward=z;axisAt=Environment.TickCount64;
+        var before = new Vector4(axes->Left, axes->Forward, axes->Pitch, axes->Turn);
+#endif
+        var wrote = ReadAxes(input, out var x, out var z, out var pitch);
+        if (wrote)
+        {
+            axes->Left = x;
+            axes->Forward = z;
+            axes->Pitch = pitch;
+            ObserveInput(DrivePolicy.Evidence.Output);
+        }
+#if JOURNAL
+        CaptureAxes(before, wrote ? new(axes->Left, axes->Forward, axes->Pitch, axes->Turn) : before, wrote);
 #endif
     }
 
     private bool ReadAxes(bool input, out float left, out float forward, out float pitch)
     {
-#if JOURNAL
-        if(input) priorMotionAt=Environment.TickCount64;
-#endif
         left = forward = pitch = 0;
         try
         {
@@ -462,7 +565,11 @@ internal sealed unsafe class Drive : IDisposable
                 flags[ConditionFlag.InFlight] ? TravelMode.Flight : TravelMode.Ground;
             if (live != mode) return Reject("移动状态已变化");
             if (!TryHeading(p.Rotation, out float heading)) return Reject("无法确认移动方向");
-            return DrivePolicy.TryAxes(goal - p.Position, heading, mode != TravelMode.Ground, out left, out forward, out pitch) && armed;
+            var delta = goal - p.Position;
+#if JOURNAL
+            worldDirection = new(delta.X, delta.Z);
+#endif
+            return DrivePolicy.TryAxes(delta, heading, mode != TravelMode.Ground, out left, out forward, out pitch) && armed;
         }
         catch (Exception) { return Reject("读取移动状态失败"); }
     }
@@ -498,6 +605,12 @@ internal sealed unsafe class Drive : IDisposable
     internal void Stop()
     {
         Pause();
+#if JOURNAL
+        StopMotion("已结束本段引导");
+        previousWrite = pendingWrite = pendingNative = lastAxes = default;
+        inputEvidence = default;
+        nextNative = nextControl = nextTurn = nextStart = nextStop = 0;
+#endif
         jumps = 0;
         takeover.Acknowledge();
         Interlocked.Exchange(ref observations,0);
@@ -517,3 +630,11 @@ internal sealed unsafe class Drive : IDisposable
         finally { walk.Dispose(); }
     }
 }
+
+#if JOURNAL
+public sealed partial class Plugin
+{
+    // Replay-only hosts omit Drive.cs and use their existing synthetic samples.
+    partial void FlushDriveMotion(bool recording) => drive.FlushMotion(recording);
+}
+#endif

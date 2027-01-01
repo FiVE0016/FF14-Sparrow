@@ -160,7 +160,10 @@ internal sealed class ReplayRecorder(uint zone,string source,long start)
                 var v=(position-prior.Position)*(1000f/(ms-prior.Ms));
                 kinetics=$" · 水平 {new Vector2(v.X,v.Z).Length():F1} 竖直 {v.Y:F1} 米/秒";
             }
-            status=$"{status} · {Footing} · {Inputs}{kinetics}";
+            var evidence=$" · {Inputs}{kinetics}";
+            var context=$"{status} · {Footing}";
+            status=context[..Math.Min(context.Length, Math.Max(0, 300-evidence.Length))] +
+                evidence[..Math.Min(300, evidence.Length)];
         }
 #endif
         if(text.Length>500) text=text[..500];

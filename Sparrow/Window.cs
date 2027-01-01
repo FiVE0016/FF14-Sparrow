@@ -8,7 +8,7 @@ public sealed partial class Plugin
 {
     private static readonly Vector4 Amber = new(1f,.69f,.31f,1f);
     private static readonly Vector4 Muted = new(.69f,.72f,.76f,1f);
-    private bool mapOnly, restoreWindow, manualView;
+    private bool mapOnly, restoreWindow, manualView, guideMode;
     private Vector2 normalPos, normalSize, viewCenter, lastMapOrigin, lastMapSize;
     private float viewScale;
 
@@ -24,6 +24,7 @@ public sealed partial class Plugin
     private void Draw()
     {
         drive.CaptureTyping(ImGui.GetIO().WantTextInput);
+        if (guide?.TryAutoOpen() == true) OpenGuide();
         if (!open) return;
         var viewport = ImGui.GetMainViewport();
         if (mapOnly)
@@ -61,10 +62,14 @@ public sealed partial class Plugin
                     normalPos = ImGui.GetWindowPos();
                     normalSize = ImGui.GetWindowSize();
                 }
-                if(replayMode) ReplayPanel();
+                if (guideMode && guide != null)
+                {
+                    if (guide.Draw()) guideMode = false;
+                }
+                else if(replayMode) ReplayPanel();
                 else Content();
             }
-            if(!open) { playAt=0; replayMode=false; if(mapOnly) ToggleMap(); }
+            if(!open) { playAt=0; guideMode=replayMode=false; if(mapOnly) ToggleMap(); }
         }
         finally
         {
@@ -94,13 +99,29 @@ public sealed partial class Plugin
             ImGui.SameLine();
         }
         var narrow = width < em * 24;
-        if (ImGui.Button(mapOnly ? "还原" : narrow ? "大图" : "最大化路线图")) ToggleMap();
-        ImGui.SameLine();
-        if (ImGui.Button(narrow ? "全览" : "适应路线")) ResetMapView();
-        ImGui.SameLine();
-        if (ImGui.Button("设置")) ImGui.OpenPopup("##SparrowOptions");
-        if(width>em*20) ImGui.SameLine();
-        if(ImGui.Button(narrow?"回放":"故障回放")) OpenReplay();
+        // Keep the guide on the existing toolbar. Shorten map controls first.
+        var available = ImGui.GetContentRegionAvail().X;
+        var padding = ImGui.GetStyle().FramePadding;
+        var compact = narrow || available < ImGui.CalcTextSize("新手教程最大化路线图适应路线设置故障回放").X +
+            padding.X * 10 + gap.X * 4;
+        var buttonsWidth = ImGui.CalcTextSize("新手教程大图全览设置回放").X;
+        var pad = Math.Clamp((available - buttonsWidth - gap.X * 4) / 10, 1, padding.X);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(pad, padding.Y));
+        try
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, Amber);
+            try { if (ImGui.Button("新手教程")) OpenGuide(); }
+            finally { ImGui.PopStyleColor(); }
+            ImGui.SameLine();
+            if (ImGui.Button(mapOnly ? "还原" : compact ? "大图" : "最大化路线图")) ToggleMap();
+            ImGui.SameLine();
+            if (ImGui.Button(compact ? "全览" : "适应路线")) ResetMapView();
+            if (available >= buttonsWidth + 10 * pad + gap.X * 4 - 1) ImGui.SameLine();
+            if (ImGui.Button("设置")) ImGui.OpenPopup("##SparrowOptions");
+            ImGui.SameLine();
+            if (ImGui.Button(compact ? "回放" : "故障回放")) OpenReplay();
+        }
+        finally { ImGui.PopStyleVar(); }
         bool ownFlag = personal is { FromFlag:true };
         if (Busy && (mapOnly || !ownFlag))
         {
@@ -111,13 +132,7 @@ public sealed partial class Plugin
         }
         if (ImGui.BeginPopup("##SparrowOptions"))
         {
-            try
-            {
-                var popupWidth = Math.Min(460f, ImGui.GetMainViewport().WorkSize.X - 45);
-                ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + popupWidth);
-                try { ImGui.Dummy(new Vector2(popupWidth,1)); Options(); }
-                finally { ImGui.PopTextWrapPos(); }
-            }
+            try { OptionsPopup(); }
             finally { ImGui.EndPopup(); }
         }
         if (pathfinderHold != null) ImGui.TextColored(Amber, pathfinderHold + "，仅可预览");
@@ -179,6 +194,39 @@ public sealed partial class Plugin
         Map(here, plan, atlas, distance.Planned);
     }
 
+    private void OptionsPopup()
+    {
+        var room = ImGui.GetMainViewport().WorkSize;
+        var em = ImGui.GetFontSize();
+        var size = new Vector2(Math.Clamp(room.X - 48, 1, Math.Max(460, 29 * em)),
+            Math.Clamp(room.Y - ImGui.GetFrameHeight() - 72, 1, 29 * em));
+        ImGui.Dummy(new Vector2(size.X, 1));
+        if (!ImGui.BeginTabBar("##SparrowOptionsTabs")) return;
+        try
+        {
+            Page("导航设置", false);
+            Page("插件推荐", true);
+        }
+        finally { ImGui.EndTabBar(); }
+
+        void Page(string label, bool recommendations)
+        {
+            if (!ImGui.BeginTabItem(label)) return;
+            try
+            {
+                var visible = ImGui.BeginChild("##optionsContent", size, false);
+                try
+                {
+                    if (!visible) return;
+                    if (recommendations) CompanionPlugins.Draw();
+                    else Options();
+                }
+                finally { ImGui.EndChild(); }
+            }
+            finally { ImGui.EndTabItem(); }
+        }
+    }
+
     private void Options()
     {
         ImGui.TextColored(Amber, "避怪策略");
@@ -210,11 +258,6 @@ public sealed partial class Plugin
         ImGui.TextWrapped("同区沿用当前移动方式，飞往需先骑乘，水下需先潜水。跨区只走免费地图出口。手动移动后自动续行。再次点击旗标按钮或使用 /sparrow stop 可停止自主导航并清除待恢复目标。外部行程请在发起插件中停止。");
         ImGui.TextWrapped("路线图仅显示本区行程。地面和障碍采样只反映附近楼层的大致通行情况。预计时间按剩余路线和当前速度估算，全程未确认时仅显示终点直距。");
         ImGui.TextColored(Muted, $"/sparrow map   ·   /sparrow stop   ·   v{typeof(Plugin).Assembly.GetName().Version}");
-        ImGui.Separator();
-        ImGui.TextColored(Amber, "新寻路插件推荐 · 探路者");
-        ImGui.TextWrapped("热烈推荐 DACT 作者肥肥皇帝的新寻路插件「探路者」，连房区传送也支持！SPARROW 已经全面落后了。打开卫月插件安装器，在 DACT 订阅源里搜索「探路者」即可。");
-        if(ImGui.Button("复制探路者官方订阅地址"))
-            ImGui.SetClipboardText("https://raw.githubusercontent.com/JackyWilliam/DalamudActCompatRepo/main/pluginmaster.json");
     }
 
     private void Map(Vector3 here, RouteSession? plan, in AtlasView atlas, bool full)

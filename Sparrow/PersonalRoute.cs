@@ -53,7 +53,17 @@ public sealed partial class Plugin
     private void RecordLocalRequest()
     {
 #if JOURNAL
-        if(external || personal is not {} goal) return;
+        if (external)
+        {
+            // JourneyHistory resolves the plugin from its matching ticket.
+            // Neither the current zone nor the request kind identifies a caller.
+            JourneyJournal.Motion("接受导航", shortPvp ? "外部请求 · 战场短程" :
+                boundGround ? "外部请求 · 指定路段" : trip != null ? "外部请求 · 跨区行程" : "外部请求 · 同区导航");
+            return;
+        }
+        if(personal is not {} goal) return;
+        JourneyJournal.Motion("接受导航", (goal.FromFlag ? "自主旗标" : "自主导航") +
+            (goal.Requested ? " · 自动续行" : goal.Panel ? " · 面板请求" : " · 命令请求，输入来源未明"));
         if(goal.Requested) JourneyJournal.Note("自动续行");
         else JourneyJournal.Note(goal.Panel?"面板请求导航":"指令请求导航",source:goal.Panel?"玩家输入":"来源未明");
         goal.Requested=true;
@@ -131,13 +141,19 @@ public sealed partial class Plugin
         bool Arrived() => client.TerritoryType == goal.Destination && !goal.Flag &&
             Vector3.DistanceSquared(me.Position,goal.Point) <= goal.Radius*goal.Radius &&
             (goal.Mode!=TravelMode.Ground || !Swimming || !new WaterSurface(terrain,me.Position.Y).NeedsBank(goal.Point));
-        if (Arrived())
+        bool ArriveIfClose()
         {
+            if (!Arrived()) return false;
             obstacles.Clear();
             personal = null;
             message = "已到达目标范围";
+#if JOURNAL
+            if (settings.RecordRoutes)
+                JourneyJournal.Motion("到达", "自主目标已在范围内，无需启动轴引导");
+#endif
             return true;
         }
+        if (ArriveIfClose()) return true;
         if (drive.Manual) return Wait(drive.InterruptReason);
         if (!drive.Available || flags[ConditionFlag.Casting] || flags[ConditionFlag.Casting87] ||
             flags[ConditionFlag.Occupied] || flags[ConditionFlag.OccupiedInEvent] ||
@@ -166,7 +182,7 @@ public sealed partial class Plugin
             }
             goal.Point = projected;
             goal.Flag = false;
-            if (Arrived()) { obstacles.Clear(); personal = null; message = "已到达目标范围"; return true; }
+            if (ArriveIfClose()) return true;
         }
         if (goal.Mode == TravelMode.Ground && Natural != TravelMode.Ground) return Wait("等待返回地面");
         if (goal.Mode == TravelMode.Dive && Natural != TravelMode.Dive) return Wait("等待进入潜水状态");

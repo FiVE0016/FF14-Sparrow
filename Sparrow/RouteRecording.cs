@@ -14,6 +14,7 @@ public sealed partial class Plugin
     private long floorDue;
 #if JOURNAL
     private long axesDue;
+    partial void FlushDriveMotion(bool recording);
 #endif
     private bool replayMode,archiveUnavailable;
     private string? recorderWarning;
@@ -55,6 +56,12 @@ public sealed partial class Plugin
     {
         try
         {
+#if JOURNAL
+            // Keep drive evidence independent of the replay archive. In particular
+            // PvP short legs carry a navigation ticket but have no position tape.
+            FlushDriveMotion(settings.RecordRoutes && !preview && (JourneyJournal.Active || personal != null) &&
+                JourneyJournal.Enabled);
+#endif
             if(!settings.RecordRoutes || archiveUnavailable || preview || shortPvp || route is not {} leg ||
                 end==null && leg.State!=Phase.Active) return;
             var now=Environment.TickCount64;

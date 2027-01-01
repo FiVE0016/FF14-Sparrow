@@ -14,10 +14,22 @@ internal static class DrivePolicy
     internal static string Source(Evidence seen) => seen switch
     {
         Evidence.Output => "SPARROW",
-        Evidence.Control or (Evidence.Control | Evidence.External) => "玩家输入",
+        Evidence.Control => "玩家输入",
         Evidence.None or Evidence.External => "来源未明",
         _ => "混合输入"
     };
+
+#if JOURNAL
+    // A reversal in the local axes alone can also be a camera turn.
+    // Compare the world direction separately and ignore near-zero samples.
+    internal static bool Reversed(Vector2 before, Vector2 after)
+    {
+        var a = before.LengthSquared();
+        var b = after.LengthSquared();
+        return a > .0001f && b > .0001f && float.IsFinite(a * b) &&
+            Vector2.Dot(before, after) <= -.5f * MathF.Sqrt(a * b);
+    }
+#endif
 
     // A non-zero native sample is never ours to overwrite. Typing can produce
     // transient key states without signalling that navigation should end.

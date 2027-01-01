@@ -7,6 +7,15 @@ using Lumina.Excel;
 
 // Deliberately no Dalamud assembly or game process. Only map files come from Lumina.
 namespace Dalamud.Configuration { public interface IPluginConfiguration {} }
+namespace LocalToolkit.Styling
+{
+    internal sealed class StarterGuide
+    {
+        internal readonly record struct Step(string Title, string Text, string Tip);
+        internal StarterGuide(Dalamud.Plugin.IDalamudPluginInterface pi, IPluginLog log, string command, string intro, params Step[] steps) {}
+        internal void Restart() {}
+    }
+}
 namespace Dalamud.Game.ClientState.Conditions
 {
     public enum ConditionFlag
@@ -262,9 +271,10 @@ namespace Sparrow
     }
     public sealed partial class Plugin
     {
-        private bool mapOnly;
+        private bool mapOnly, guideMode;
+        private void ToggleMap() => mapOnly = !mapOnly;
         private void ResetMapView() {}
-        private void Draw() => _ = mapOnly || open;
+        private void Draw() => _ = mapOnly || guideMode || open;
         internal bool AtGate => trip?.Stage == Segment.Wait;
         internal bool Active => activity.On;
         internal int Jumps => drive.GroundJumps;
